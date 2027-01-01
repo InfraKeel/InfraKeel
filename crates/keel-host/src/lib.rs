@@ -1,4 +1,5 @@
 pub mod backend;
+pub mod drivers;
 pub mod lock;
 pub mod store;
 
@@ -21,6 +22,11 @@ use uuid::Uuid;
 
 pub use backend::{
     DetectedHostInfo, FaultPoint, HostBackend, LinuxHostBackend, SyntheticHostBackend,
+};
+pub use drivers::{
+    AptDriver, AptSimulationReport, BoundedCommandOutput, BoundedCommandSpec, ComposeDriver,
+    ComposeProjectSpec, NginxDriver, NginxSiteRelation, NginxTopologyReport, ProbeOutcome,
+    ProbeRunner, SystemdDriver, SystemdUnitInspection, run_bounded_command,
 };
 pub use lock::HostWriteLock;
 pub use store::{DerivedHostLock, HostMetaRecord, StateStore};

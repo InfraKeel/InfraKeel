@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, ValueEnum};
 use keel::{ManagementCommand, ManagementService};
 use keel_api::SecretRedactor;
-use keel_core::DriverKind;
+use keel_core::{DriverKind, ExecutionScope};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -89,6 +89,12 @@ enum Commands {
     Schema {
         #[command(subcommand)]
         sub: SchemaSub,
+    },
+
+    /// Native driver inspection and service lifecycle operations
+    Service {
+        #[command(subcommand)]
+        sub: ServiceSub,
     },
 
     /// Host ledger maintenance utilities
@@ -183,6 +189,37 @@ enum SchemaSub {
         #[arg(long)]
         out_dir: PathBuf,
     },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ScopeArg {
+    System,
+    User,
+}
+
+impl From<ScopeArg> for ExecutionScope {
+    fn from(v: ScopeArg) -> Self {
+        match v {
+            ScopeArg::System => ExecutionScope::System,
+            ScopeArg::User => ExecutionScope::User,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum ServiceSub {
+    /// Observe a systemd unit across system/user scopes, socket activation, and timers
+    UnitStatus {
+        unit_name: String,
+        #[arg(long, value_enum)]
+        scope: Option<ScopeArg>,
+        #[arg(long)]
+        user: Option<String>,
+        #[arg(long)]
+        live: bool,
+    },
+    /// Inspect Nginx shared includes, symlinks, and TLS certificate fingerprints
+    NginxTopology,
 }
 
 #[derive(Debug, Subcommand)]
@@ -286,6 +323,20 @@ fn main() -> ExitCode {
         Commands::Schema {
             sub: SchemaSub::Export { out_dir },
         } => ManagementCommand::SchemaExport { out_dir },
+        Commands::Service { sub } => match sub {
+            ServiceSub::UnitStatus {
+                unit_name,
+                scope,
+                user,
+                live,
+            } => ManagementCommand::ServiceUnitStatus {
+                unit_name,
+                scope: scope.map(Into::into),
+                user,
+                live,
+            },
+            ServiceSub::NginxTopology => ManagementCommand::ServiceNginxTopology,
+        },
         Commands::Host {
             sub: HostSub::RebuildLock,
         } => ManagementCommand::HostRebuildLock,

@@ -5,14 +5,15 @@ use keel_api::{
     API_SCHEMA_V1, ApiError, ApiRequest, ApiResponse, ErrorCode, RetrySemantics, SecretRedactor,
 };
 use keel_core::{
-    CatalogDoctorReport, CatalogInitMode, CatalogInitReport, DriverKind, LintReport,
-    MigrationReport, Plan, Receipt, RecipeTestReport, doctor_catalog, export_all_schemas,
-    init_catalog, init_recipe_scaffold, lint_catalog, lint_recipe_dir, migrate_catalog,
-    restore_catalog_backup, test_catalog_recipes,
+    CatalogDoctorReport, CatalogInitMode, CatalogInitReport, DriverKind, ExecutionScope,
+    LintReport, MigrationReport, ObservationState, Plan, Receipt, RecipeTestReport, doctor_catalog,
+    export_all_schemas, init_catalog, init_recipe_scaffold, lint_catalog, lint_recipe_dir,
+    migrate_catalog, restore_catalog_backup, test_catalog_recipes,
 };
 use keel_host::{
     DerivedHostLock, DetectedHostInfo, HistoryReport, HostBackend, HostEngine, HostPaths,
-    InspectReport, LinuxHostBackend, VerifyReport,
+    InspectReport, LinuxHostBackend, NginxDriver, NginxTopologyReport, SystemdDriver,
+    SystemdUnitInspection, VerifyReport,
 };
 use serde::Serialize;
 use uuid::Uuid;
@@ -63,6 +64,13 @@ pub enum ManagementCommand {
     SchemaExport {
         out_dir: PathBuf,
     },
+    ServiceUnitStatus {
+        unit_name: String,
+        scope: Option<ExecutionScope>,
+        user: Option<String>,
+        live: bool,
+    },
+    ServiceNginxTopology,
     HostRebuildLock,
     RequireInteractiveConfirmation,
 }
@@ -462,6 +470,66 @@ impl<B: HostBackend> ManagementService<B> {
                     |_| String::new(),
                 ),
             },
+            ManagementCommand::ServiceUnitStatus {
+                unit_name,
+                scope,
+                user,
+                live,
+            } => {
+                let insp = SystemdDriver::observe_unit(
+                    &self.engine.paths,
+                    &unit_name,
+                    scope,
+                    user.as_deref(),
+                    live,
+                    &self.engine.redactor,
+                );
+                if insp.observation.state == ObservationState::Ambiguous {
+                    let err = ApiError::unaccepted(
+                        ErrorCode::ConflictOrDrift,
+                        RetrySemantics::DoNotRetryFixInput,
+                        insp.observation
+                            .details
+                            .get("message")
+                            .cloned()
+                            .unwrap_or_else(|| format!("ambiguous systemd unit `{unit_name}`")),
+                        &self.engine.redactor,
+                    );
+                    self.render_response::<SystemdUnitInspection>(
+                        ApiResponse::failure(req_id, err),
+                        |_| String::new(),
+                    )
+                } else {
+                    self.render_response(ApiResponse::success(req_id, insp), |i| {
+                        format!(
+                            "unit={} state={:?} active={:?} socket_activated={}",
+                            i.unit_name,
+                            i.observation.state,
+                            i.observation.active_state,
+                            i.socket_activated
+                        )
+                    })
+                }
+            }
+            ManagementCommand::ServiceNginxTopology => {
+                match NginxDriver::inspect_topology(&self.engine.paths) {
+                    Ok(topo) => self.render_response(ApiResponse::success(req_id, topo), |t| {
+                        format!(
+                            "nginx_conf={} sites={} shared_includes={}",
+                            t.main_config,
+                            t.sites.len(),
+                            t.shared_include_consumers.len()
+                        )
+                    }),
+                    Err(e) => self.render_response::<NginxTopologyReport>(
+                        ApiResponse::failure(
+                            req_id,
+                            ApiError::from_core(&e, &self.engine.redactor),
+                        ),
+                        |_| String::new(),
+                    ),
+                }
+            }
             ManagementCommand::HostRebuildLock => match self.make_req((), true) {
                 Ok(req) => {
                     let resp = self.engine.rebuild_derived_lock(&req);
