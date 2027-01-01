@@ -1,0 +1,19 @@
+InfraKeel
+Copyright 2027 InfraKeel Contributors
+
+This product includes software developed by the InfraKeel project
+(https://github.com/InfraKeel/InfraKeel), licensed under the Apache License,
+Version 2.0.
+
+Third-party Rust dependencies are resolved exclusively from crates.io via
+Cargo.lock under permissive open-source licenses (Apache-2.0, MIT, BSD-3-Clause,
+ISC, Unicode-3.0, and Zlib), including:
+
+- clap (MIT OR Apache-2.0)
+- serde, serde_json, toml, semver, thiserror (MIT OR Apache-2.0)
+- schemars (MIT)
+- rusqlite and bundled SQLite (MIT / Public Domain)
+- tracing and tracing-subscriber (MIT)
+- tokio (MIT)
+- reqwest and rustls ecosystem crates (MIT OR Apache-2.0 / ISC)
+- sha2, hex, base64, chrono, uuid, tar, flate2, libc (MIT OR Apache-2.0)

@@ -1,0 +1,578 @@
+use std::io::IsTerminal;
+use std::path::PathBuf;
+
+use keel_api::{
+    API_SCHEMA_V1, ApiError, ApiRequest, ApiResponse, ErrorCode, RetrySemantics, SecretRedactor,
+};
+use keel_core::{
+    CatalogDoctorReport, CatalogInitMode, CatalogInitReport, DriverKind, LintReport,
+    MigrationReport, Plan, Receipt, RecipeTestReport, doctor_catalog, export_all_schemas,
+    init_catalog, init_recipe_scaffold, lint_catalog, lint_recipe_dir, migrate_catalog,
+    restore_catalog_backup, test_catalog_recipes,
+};
+use keel_host::{
+    DerivedHostLock, DetectedHostInfo, HistoryReport, HostBackend, HostEngine, HostPaths,
+    InspectReport, LinuxHostBackend, VerifyReport,
+};
+use serde::Serialize;
+use uuid::Uuid;
+
+#[derive(Debug, Clone)]
+pub enum ManagementCommand {
+    Inspect,
+    AdoptPlan {
+        catalog_dir: PathBuf,
+        instance: Option<String>,
+    },
+    Apply {
+        plan_id: String,
+        target_override: Option<String>,
+    },
+    Detach {
+        instance_id: String,
+    },
+    Verify,
+    History,
+    OperationGet {
+        operation_id: String,
+    },
+    CatalogInit {
+        dir: PathBuf,
+        existing: bool,
+    },
+    CatalogDoctor {
+        dir: PathBuf,
+    },
+    CatalogMigrate {
+        dir: PathBuf,
+        dry_run: bool,
+        restore_backup: bool,
+    },
+    RecipeInit {
+        dir: PathBuf,
+        driver: DriverKind,
+    },
+    RecipeLint {
+        path: PathBuf,
+        include_examples: bool,
+    },
+    RecipeTest {
+        dir: PathBuf,
+        include_examples: bool,
+    },
+    SchemaExport {
+        out_dir: PathBuf,
+    },
+    HostRebuildLock,
+    RequireInteractiveConfirmation,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExecutionOutcome {
+    pub exit_code: i32,
+    pub ok: bool,
+    pub error_code: Option<ErrorCode>,
+    pub json_output: String,
+    pub text_output: String,
+}
+
+/// Unified single management use-case entry point shared 1:1 across CLI text, CLI `--json`, and Rust library callers (G01 / K03).
+pub struct ManagementService<B: HostBackend> {
+    pub engine: HostEngine<B>,
+    pub principal: String,
+    pub capabilities: Vec<keel_core::Capability>,
+    pub idempotency_key: Option<String>,
+    pub is_tty: bool,
+}
+
+impl ManagementService<LinuxHostBackend> {
+    pub fn new_linux(root: PathBuf, principal: String, redactor: SecretRedactor) -> Self {
+        Self {
+            engine: HostEngine::new(HostPaths::new(root), LinuxHostBackend::new(), redactor),
+            principal,
+            capabilities: DetectedHostInfo::full_capabilities(),
+            idempotency_key: None,
+            is_tty: std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
+        }
+    }
+}
+
+impl<B: HostBackend> ManagementService<B> {
+    pub fn new_with_backend(
+        paths: HostPaths,
+        backend: B,
+        principal: String,
+        redactor: SecretRedactor,
+    ) -> Self {
+        Self {
+            engine: HostEngine::new(paths, backend, redactor),
+            principal,
+            capabilities: DetectedHostInfo::full_capabilities(),
+            idempotency_key: None,
+            is_tty: false,
+        }
+    }
+
+    fn make_req<T>(&self, payload: T, is_write: bool) -> Result<ApiRequest<T>, ApiError> {
+        let (host, _, _) = self.engine.current_host_state()?;
+        let idem = if is_write {
+            Some(
+                self.idempotency_key
+                    .clone()
+                    .unwrap_or_else(|| format!("idem-{}", Uuid::new_v4())),
+            )
+        } else {
+            self.idempotency_key.clone()
+        };
+        Ok(ApiRequest {
+            schema_version: API_SCHEMA_V1.to_string(),
+            request_id: format!("req-{}", Uuid::new_v4()),
+            idempotency_key: idem,
+            target_identity: host.host_id,
+            target_epoch: host.trust_epoch,
+            principal: self.principal.clone(),
+            capabilities: self.capabilities.clone(),
+            expected_generation: Some(host.generation),
+            payload,
+        })
+    }
+
+    pub fn execute(&self, cmd: ManagementCommand) -> ExecutionOutcome {
+        let req_id = format!("req-{}", Uuid::new_v4());
+        match cmd {
+            ManagementCommand::RequireInteractiveConfirmation => {
+                if !self.is_tty {
+                    let err = ApiError::unaccepted(
+                        ErrorCode::NonInteractiveInputRequired,
+                        RetrySemantics::DoNotRetryFixInput,
+                        "interactive confirmation refused on non-TTY stream; pass an explicit sealed plan ID",
+                        &self.engine.redactor,
+                    );
+                    return self.render_response::<serde_json::Value>(
+                        ApiResponse::failure(req_id, err),
+                        |_| String::new(),
+                    );
+                }
+                self.render_response(
+                    ApiResponse::success(req_id, serde_json::json!({"tty": true})),
+                    |_| "TTY interactive mode available".to_string(),
+                )
+            }
+            ManagementCommand::Inspect => match self.make_req((), false) {
+                Ok(req) => {
+                    let resp = self.engine.inspect(&req);
+                    self.render_response(resp, format_inspect_text)
+                }
+                Err(e) => self
+                    .render_response::<InspectReport>(ApiResponse::failure(req_id, e), |_| {
+                        String::new()
+                    }),
+            },
+            ManagementCommand::AdoptPlan {
+                catalog_dir,
+                instance,
+            } => match self.make_req((catalog_dir, instance), false) {
+                Ok(req) => {
+                    let resp = self.engine.plan_adopt(&req);
+                    self.render_response(resp, format_plan_text)
+                }
+                Err(e) => {
+                    self.render_response::<Plan>(ApiResponse::failure(req_id, e), |_| String::new())
+                }
+            },
+            ManagementCommand::Apply {
+                plan_id,
+                target_override,
+            } => match self.make_req((plan_id, target_override), true) {
+                Ok(req) => {
+                    let resp = self.engine.apply_plan(&req);
+                    self.render_response(resp, format_receipt_text)
+                }
+                Err(e) => self
+                    .render_response::<Receipt>(ApiResponse::failure(req_id, e), |_| String::new()),
+            },
+            ManagementCommand::Detach { instance_id } => match self.make_req(instance_id, true) {
+                Ok(req) => {
+                    let resp = self.engine.detach_instance(&req);
+                    self.render_response(resp, format_receipt_text)
+                }
+                Err(e) => self
+                    .render_response::<Receipt>(ApiResponse::failure(req_id, e), |_| String::new()),
+            },
+            ManagementCommand::Verify => match self.make_req((), false) {
+                Ok(req) => {
+                    let resp = self.engine.verify(&req);
+                    self.render_response(resp, format_verify_text)
+                }
+                Err(e) => self
+                    .render_response::<VerifyReport>(ApiResponse::failure(req_id, e), |_| {
+                        String::new()
+                    }),
+            },
+            ManagementCommand::History => match self.make_req((), false) {
+                Ok(req) => {
+                    let resp = self.engine.history(&req);
+                    self.render_response(resp, format_history_text)
+                }
+                Err(e) => self
+                    .render_response::<HistoryReport>(ApiResponse::failure(req_id, e), |_| {
+                        String::new()
+                    }),
+            },
+            ManagementCommand::OperationGet { operation_id } => {
+                match self.make_req(operation_id, false) {
+                    Ok(req) => {
+                        let resp = self.engine.operation_get(&req);
+                        self.render_response(resp, |op| {
+                            format!(
+                                "operation={} plan={} status={:?} generation={}->{}",
+                                op.operation_id,
+                                op.plan_id,
+                                op.status,
+                                op.before_generation,
+                                op.after_generation
+                            )
+                        })
+                    }
+                    Err(e) => self.render_response::<keel_core::Operation>(
+                        ApiResponse::failure(req_id, e),
+                        |_| String::new(),
+                    ),
+                }
+            }
+            ManagementCommand::CatalogInit { dir, existing } => {
+                let mode = if existing {
+                    CatalogInitMode::Existing
+                } else {
+                    CatalogInitMode::Standard
+                };
+                match init_catalog(&dir, mode) {
+                    Ok(rep) => self.render_response(
+                        ApiResponse::success(req_id, rep),
+                        format_catalog_init_text,
+                    ),
+                    Err(e) => self.render_response::<CatalogInitReport>(
+                        ApiResponse::failure(
+                            req_id,
+                            ApiError::from_core(&e, &self.engine.redactor),
+                        ),
+                        |_| String::new(),
+                    ),
+                }
+            }
+            ManagementCommand::CatalogDoctor { dir } => match doctor_catalog(&dir) {
+                Ok(rep) => {
+                    if rep.healthy {
+                        self.render_response(ApiResponse::success(req_id, rep), |r| {
+                            format!(
+                                "catalog={} schema={} healthy=true installable={} examples={}",
+                                r.catalog_id,
+                                r.schema_version,
+                                r.installable_recipe_ids.len(),
+                                r.example_recipe_ids.len()
+                            )
+                        })
+                    } else {
+                        let err = ApiError::unaccepted(
+                            ErrorCode::InvalidInput,
+                            RetrySemantics::DoNotRetryFixInput,
+                            format!("catalog `{}` failed doctor check", rep.catalog_id),
+                            &self.engine.redactor,
+                        );
+                        self.render_response::<CatalogDoctorReport>(
+                            ApiResponse::failure(req_id, err),
+                            |_| String::new(),
+                        )
+                    }
+                }
+                Err(e) => self.render_response::<CatalogDoctorReport>(
+                    ApiResponse::failure(req_id, ApiError::from_core(&e, &self.engine.redactor)),
+                    |_| String::new(),
+                ),
+            },
+            ManagementCommand::CatalogMigrate {
+                dir,
+                dry_run,
+                restore_backup,
+            } => {
+                if restore_backup {
+                    match restore_catalog_backup(&dir) {
+                        Ok(p) => self.render_response(
+                            ApiResponse::success(
+                                req_id,
+                                serde_json::json!({ "restored_path": p.display().to_string() }),
+                            ),
+                            |v| format!("restored {}", v["restored_path"].as_str().unwrap_or("")),
+                        ),
+                        Err(e) => self.render_response::<serde_json::Value>(
+                            ApiResponse::failure(
+                                req_id,
+                                ApiError::from_core(&e, &self.engine.redactor),
+                            ),
+                            |_| String::new(),
+                        ),
+                    }
+                } else {
+                    match migrate_catalog(&dir, dry_run) {
+                        Ok(rep) => self.render_response(ApiResponse::success(req_id, rep), |r| {
+                            format!(
+                                "migrate dry_run={} migrated={} from={} to={}",
+                                r.dry_run, r.migrated, r.from_version, r.to_version
+                            )
+                        }),
+                        Err(e) => self.render_response::<MigrationReport>(
+                            ApiResponse::failure(
+                                req_id,
+                                ApiError::from_core(&e, &self.engine.redactor),
+                            ),
+                            |_| String::new(),
+                        ),
+                    }
+                }
+            }
+            ManagementCommand::RecipeInit { dir, driver } => {
+                match init_recipe_scaffold(&dir, driver) {
+                    Ok(p) => self.render_response(
+                        ApiResponse::success(
+                            req_id,
+                            serde_json::json!({ "recipe_toml": p.display().to_string() }),
+                        ),
+                        |v| format!("initialized {}", v["recipe_toml"].as_str().unwrap_or("")),
+                    ),
+                    Err(e) => self.render_response::<serde_json::Value>(
+                        ApiResponse::failure(
+                            req_id,
+                            ApiError::from_core(&e, &self.engine.redactor),
+                        ),
+                        |_| String::new(),
+                    ),
+                }
+            }
+            ManagementCommand::RecipeLint {
+                path,
+                include_examples,
+            } => {
+                let res = if path.join("catalog.toml").is_file() {
+                    lint_catalog(&path, include_examples)
+                } else {
+                    lint_recipe_dir(&path)
+                };
+                match res {
+                    Ok(rep) if rep.passed => {
+                        self.render_response(ApiResponse::success(req_id, rep), |r| {
+                            format!(
+                                "lint passed=true checked_recipes={}",
+                                r.checked_recipes.join(",")
+                            )
+                        })
+                    }
+                    Ok(rep) => {
+                        let first_code = rep
+                            .findings
+                            .first()
+                            .map(|f| f.code.as_str())
+                            .unwrap_or("LINT_ERROR");
+                        let err_code = if first_code.contains("REJECTED")
+                            || first_code.contains("ESCAPE")
+                            || first_code.contains("UNAPPROVED")
+                            || first_code.contains("FORBIDDEN")
+                            || first_code.contains("OVERPRIVILEGED")
+                        {
+                            ErrorCode::HighRiskFieldRejected
+                        } else {
+                            ErrorCode::InvalidInput
+                        };
+                        let summary = rep
+                            .findings
+                            .iter()
+                            .map(|f| format!("{}: [{}] {}", f.recipe_id, f.code, f.message))
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                        let err = ApiError::unaccepted(
+                            err_code,
+                            RetrySemantics::DoNotRetryFixInput,
+                            summary,
+                            &self.engine.redactor,
+                        );
+                        self.render_response::<LintReport>(
+                            ApiResponse::failure(req_id, err),
+                            |_| String::new(),
+                        )
+                    }
+                    Err(e) => self.render_response::<LintReport>(
+                        ApiResponse::failure(
+                            req_id,
+                            ApiError::from_core(&e, &self.engine.redactor),
+                        ),
+                        |_| String::new(),
+                    ),
+                }
+            }
+            ManagementCommand::RecipeTest {
+                dir,
+                include_examples,
+            } => match test_catalog_recipes(&dir, include_examples) {
+                Ok(rep) if rep.passed => {
+                    self.render_response(ApiResponse::success(req_id, rep), |r| {
+                        format!(
+                            "recipe test passed=true tested={}",
+                            r.tested_recipes.join(",")
+                        )
+                    })
+                }
+                Ok(rep) => {
+                    let err = ApiError::unaccepted(
+                        ErrorCode::InvalidInput,
+                        RetrySemantics::DoNotRetryFixInput,
+                        rep.failures.join("; "),
+                        &self.engine.redactor,
+                    );
+                    self.render_response::<RecipeTestReport>(
+                        ApiResponse::failure(req_id, err),
+                        |_| String::new(),
+                    )
+                }
+                Err(e) => self.render_response::<RecipeTestReport>(
+                    ApiResponse::failure(req_id, ApiError::from_core(&e, &self.engine.redactor)),
+                    |_| String::new(),
+                ),
+            },
+            ManagementCommand::SchemaExport { out_dir } => match export_all_schemas(&out_dir) {
+                Ok(paths) => {
+                    let strs: Vec<String> =
+                        paths.into_iter().map(|p| p.display().to_string()).collect();
+                    self.render_response(
+                        ApiResponse::success(
+                            req_id,
+                            serde_json::json!({ "exported_schemas": strs }),
+                        ),
+                        |v| {
+                            format!(
+                                "exported {} schemas",
+                                v["exported_schemas"]
+                                    .as_array()
+                                    .map(|a| a.len())
+                                    .unwrap_or(0)
+                            )
+                        },
+                    )
+                }
+                Err(e) => self.render_response::<serde_json::Value>(
+                    ApiResponse::failure(req_id, ApiError::from_core(&e, &self.engine.redactor)),
+                    |_| String::new(),
+                ),
+            },
+            ManagementCommand::HostRebuildLock => match self.make_req((), true) {
+                Ok(req) => {
+                    let resp = self.engine.rebuild_derived_lock(&req);
+                    self.render_response(resp, |d: &DerivedHostLock| {
+                        format!(
+                            "rebuilt host.lock host={} generation={} claims={}",
+                            d.host_id, d.generation, d.claim_count
+                        )
+                    })
+                }
+                Err(e) => self
+                    .render_response::<DerivedHostLock>(ApiResponse::failure(req_id, e), |_| {
+                        String::new()
+                    }),
+            },
+        }
+    }
+
+    fn render_response<T: Serialize>(
+        &self,
+        resp: ApiResponse<T>,
+        fmt_ok: impl FnOnce(&T) -> String,
+    ) -> ExecutionOutcome {
+        let json_output = resp.to_redacted_json(&self.engine.redactor);
+        let error_code = resp.error.as_ref().map(|e| e.code);
+        let text_output = if let Some(data) = &resp.data {
+            self.engine.redactor.redact_str(&fmt_ok(data))
+        } else if let Some(err) = &resp.error {
+            self.engine.redactor.redact_str(&format!(
+                "error[{}] (acceptance={:?}, retry={:?}): {}",
+                serde_json::to_string(&err.code)
+                    .unwrap_or_default()
+                    .trim_matches('"'),
+                err.acceptance,
+                err.retry,
+                err.message
+            ))
+        } else {
+            String::new()
+        };
+
+        ExecutionOutcome {
+            exit_code: resp.exit_code,
+            ok: resp.ok,
+            error_code,
+            json_output,
+            text_output,
+        }
+    }
+}
+
+fn format_inspect_text(rep: &InspectReport) -> String {
+    format!(
+        "host={} os={}:{} arch={} epoch={} generation={} ledger_initialized={} observations={} claimed={}",
+        rep.host.host_id,
+        rep.host.os_id,
+        rep.host.os_version,
+        rep.host.arch,
+        rep.host.trust_epoch,
+        rep.host.generation,
+        rep.initialized_ledger,
+        rep.observations.len(),
+        rep.claimed_instances.len()
+    )
+}
+
+fn format_plan_text(plan: &Plan) -> String {
+    format!(
+        "plan_id={} action={:?} host={} expected_generation={} steps={}",
+        plan.plan_id,
+        plan.action,
+        plan.binding.host_id,
+        plan.binding.expected_generation,
+        plan.steps.len()
+    )
+}
+
+fn format_receipt_text(rcpt: &Receipt) -> String {
+    format!(
+        "receipt_id={} operation_id={} status={:?} generation={}",
+        rcpt.receipt_id, rcpt.operation_id, rcpt.status, rcpt.final_generation
+    )
+}
+
+fn format_verify_text(rep: &VerifyReport) -> String {
+    format!(
+        "host={} generation={} healthy={} derived_lock_valid={} issues={}",
+        rep.host_id,
+        rep.generation,
+        rep.healthy,
+        rep.derived_lock_valid,
+        rep.issues.len()
+    )
+}
+
+fn format_history_text(rep: &HistoryReport) -> String {
+    format!(
+        "host={} generation={} operations={} receipts={}",
+        rep.host_id,
+        rep.generation,
+        rep.operations.len(),
+        rep.receipts.len()
+    )
+}
+
+fn format_catalog_init_text(rep: &CatalogInitReport) -> String {
+    format!(
+        "catalog_dir={} changed={} created={} preserved={}",
+        rep.catalog_dir,
+        rep.changed,
+        rep.created_files.len(),
+        rep.preserved_files.len()
+    )
+}
