@@ -1,5 +1,6 @@
 pub mod backend;
 pub mod drivers;
+pub mod lifecycle;
 pub mod lock;
 pub mod store;
 
@@ -27,6 +28,11 @@ pub use drivers::{
     AptDriver, AptSimulationReport, BoundedCommandOutput, BoundedCommandSpec, ComposeDriver,
     ComposeProjectSpec, NginxDriver, NginxSiteRelation, NginxTopologyReport, ProbeOutcome,
     ProbeRunner, SystemdDriver, SystemdUnitInspection, run_bounded_command,
+};
+pub use lifecycle::{
+    ExternalEffectStep, PurgeScopeItem, RecoveryDecision, UninstallReport, UninstallRequestSpec,
+    UpgradeExecutionResult, UpgradeSwitchSpec, decide_crash_recovery, execute_tracked_effect,
+    execute_uninstall, execute_upgrade_with_compensation, verify_lock_interior_baseline,
 };
 pub use lock::HostWriteLock;
 pub use store::{DerivedHostLock, HostMetaRecord, StateStore};
