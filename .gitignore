@@ -1,0 +1,15 @@
+# Cargo build artifacts
+/target/
+debug/
+
+# rustfmt backup files
+**/*.rs.bk
+
+# MSVC Windows debug symbols
+*.pdb
+
+# Local environment and OS files
+.env
+.env.*
+.DS_Store
+Thumbs.db
