@@ -1,4 +1,5 @@
 pub mod backend;
+pub mod bundle_restore;
 pub mod drivers;
 pub mod lifecycle;
 pub mod lock;
@@ -23,6 +24,13 @@ use uuid::Uuid;
 
 pub use backend::{
     DetectedHostInfo, FaultPoint, HostBackend, LinuxHostBackend, SyntheticHostBackend,
+};
+pub use bundle_restore::{
+    BACKUP_SCHEMA_V1, BUNDLE_SCHEMA_V1, BackupEntrySpec, BackupSnapshotManifest, BundleFileEntry,
+    ExternalEncryptionMeta, FetchRequestRecord, FreshInstallReport, OfflineBundleManifest,
+    SelectiveFetchBudget, SelectiveFetchReport, StatefulRestoreReport,
+    fresh_install_from_recipe_dir, pack_offline_bundle, restore_stateful_snapshot,
+    selective_fetch_recipe_http, verify_and_extract_bundle,
 };
 pub use drivers::{
     AptDriver, AptSimulationReport, BoundedCommandOutput, BoundedCommandSpec, ComposeDriver,

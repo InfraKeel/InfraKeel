@@ -97,6 +97,18 @@ enum Commands {
         sub: ServiceSub,
     },
 
+    /// Pack, verify, and install verified offline recipe bundles
+    Bundle {
+        #[command(subcommand)]
+        sub: BundleSub,
+    },
+
+    /// Verify and restore stateful off-host application backups
+    Backup {
+        #[command(subcommand)]
+        sub: BackupSub,
+    },
+
     /// Host ledger maintenance utilities
     Host {
         #[command(subcommand)]
@@ -223,9 +235,61 @@ enum ServiceSub {
 }
 
 #[derive(Debug, Subcommand)]
+enum BundleSub {
+    /// Pack a recipe and its templates into a verified `.tar.gz` offline bundle
+    Pack {
+        #[arg(long)]
+        catalog: PathBuf,
+        #[arg(long)]
+        recipe: String,
+        #[arg(long, default_value = "x86_64")]
+        arch: String,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Verify bundle integrity, architecture, path boundaries, and SHA-256 digests
+    Verify {
+        bundle: PathBuf,
+        #[arg(long, default_value = "x86_64")]
+        arch: String,
+    },
+    /// Install a verified offline bundle onto the host
+    Install {
+        bundle: PathBuf,
+        #[arg(long)]
+        instance: Option<String>,
+        #[arg(long)]
+        data_verified_ready: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum BackupSub {
+    /// Restore and verify a stateful snapshot (UID/GID, mode, SQLite row counts, login digest)
+    Restore {
+        #[arg(long)]
+        snapshot_dir: PathBuf,
+        #[arg(long)]
+        snapshot_id: String,
+        #[arg(long)]
+        consistency_group: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum HostSub {
     /// Rebuild derived `/var/lib/keel/host.lock` from the authoritative SQLite ledger
     RebuildLock,
+    /// Rotate host identity and trust epoch after host reinstallation
+    RotateEpoch {
+        #[arg(long)]
+        new_host_id: Option<String>,
+    },
+    /// Upgrade state ledger schema from v0.1 (v1) to v0.2 (v2) with rollback backup
+    MigrateState {
+        #[arg(long)]
+        backup: PathBuf,
+    },
 }
 
 fn default_root_path() -> PathBuf {
@@ -337,9 +401,53 @@ fn main() -> ExitCode {
             },
             ServiceSub::NginxTopology => ManagementCommand::ServiceNginxTopology,
         },
-        Commands::Host {
-            sub: HostSub::RebuildLock,
-        } => ManagementCommand::HostRebuildLock,
+        Commands::Bundle { sub } => match sub {
+            BundleSub::Pack {
+                catalog,
+                recipe,
+                arch,
+                out,
+            } => ManagementCommand::BundlePack {
+                catalog_dir: catalog,
+                recipe_id: recipe,
+                target_arch: arch,
+                out_path: out,
+            },
+            BundleSub::Verify { bundle, arch } => ManagementCommand::BundleVerify {
+                bundle_path: bundle,
+                expected_arch: arch,
+            },
+            BundleSub::Install {
+                bundle,
+                instance,
+                data_verified_ready,
+            } => ManagementCommand::BundleInstall {
+                bundle_path: bundle,
+                instance_id: instance,
+                data_verified_ready,
+            },
+        },
+        Commands::Backup {
+            sub:
+                BackupSub::Restore {
+                    snapshot_dir,
+                    snapshot_id,
+                    consistency_group,
+                },
+        } => ManagementCommand::BackupRestore {
+            snapshot_dir,
+            snapshot_id,
+            consistency_group,
+        },
+        Commands::Host { sub } => match sub {
+            HostSub::RebuildLock => ManagementCommand::HostRebuildLock,
+            HostSub::RotateEpoch { new_host_id } => {
+                ManagementCommand::HostRotateEpoch { new_host_id }
+            }
+            HostSub::MigrateState { backup } => ManagementCommand::HostMigrateState {
+                backup_path: backup,
+            },
+        },
     };
 
     let outcome = service.execute(cmd);
