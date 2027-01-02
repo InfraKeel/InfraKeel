@@ -261,6 +261,19 @@ impl<T: Serialize> ApiResponse<T> {
         }
     }
 
+    pub fn failure_with_data(request_id: impl Into<String>, data: T, err: ApiError) -> Self {
+        Self {
+            schema_version: API_SCHEMA_V1.to_string(),
+            request_id: request_id.into(),
+            ok: false,
+            acceptance: err.acceptance,
+            exit_code: err.exit_code,
+            responded_at_utc: Utc::now(),
+            data: Some(data),
+            error: Some(err),
+        }
+    }
+
     /// Serializes the response to deterministic redacted JSON without any interactive chatter (K03, K05).
     pub fn to_redacted_json(&self, redactor: &SecretRedactor) -> String {
         let mut val = serde_json::to_value(self).unwrap_or(serde_json::Value::Null);

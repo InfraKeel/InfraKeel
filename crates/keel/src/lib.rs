@@ -1,26 +1,207 @@
+use std::collections::BTreeMap;
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use keel_api::{
     API_SCHEMA_V1, ApiError, ApiRequest, ApiResponse, ErrorCode, RetrySemantics, SecretRedactor,
 };
 use keel_core::{
-    CatalogDoctorReport, CatalogInitMode, CatalogInitReport, DriverKind, ExecutionScope,
-    LintReport, MigrationReport, ObservationState, Plan, Receipt, RecipeTestReport, doctor_catalog,
-    export_all_schemas, init_catalog, init_recipe_scaffold, lint_catalog, lint_recipe_dir,
-    migrate_catalog, restore_catalog_backup, test_catalog_recipes,
+    CatalogDoctorReport, CatalogInitMode, CatalogInitReport, DiffReport, DriverKind,
+    ExecutionScope, LintReport, MigrationReport, ObservationState, Plan, PlanAction, Receipt,
+    RecipeTestReport, TypedValue, doctor_catalog, export_all_schemas, init_catalog,
+    init_recipe_scaffold, lint_catalog, lint_recipe_dir, migrate_catalog, restore_catalog_backup,
+    test_catalog_recipes,
 };
 use keel_host::{
     DerivedHostLock, DetectedHostInfo, FleetBatchRolloutReport, FleetStatusReport,
     FreshInstallReport, HistoryReport, HostBackend, HostEngine, HostMetaRecord, HostPaths,
-    InspectReport, LinuxHostBackend, NginxDriver, NginxTopologyReport, OfflineBundleManifest,
-    RpcOperationLookup, StateStore, StatefulRestoreReport, SystemdDriver, SystemdUnitInspection,
-    VerifyReport, fleet_query_operation, fleet_rollout_bundle, fleet_status,
-    fresh_install_from_recipe_dir, pack_offline_bundle, restore_stateful_snapshot,
-    verify_and_extract_bundle,
+    InspectReport, InstanceLogsReport, InstanceProbeReport, InstanceStatusReport, LinuxHostBackend,
+    NginxDriver, NginxTopologyReport, OfflineBundleManifest, RpcOperationLookup,
+    SelectiveFetchBudget, SelectiveFetchReport, ServiceLifecycleAction, StateStore,
+    StatefulRestoreReport, SystemdDriver, SystemdUnitInspection, TargetRolloutState,
+    UninstallReport, VerifyReport, fleet_query_operation, fleet_rollout_bundle, fleet_status,
+    fresh_install_from_recipe_dir_with_context, pack_offline_bundle, restore_stateful_snapshot,
+    selective_fetch_recipe_http, verify_and_extract_bundle,
 };
 use serde::Serialize;
 use uuid::Uuid;
+
+pub fn parse_inputs_file(
+    path: &Path,
+    section: Option<&str>,
+    redactor: &SecretRedactor,
+) -> Result<BTreeMap<String, TypedValue>, ApiError> {
+    let raw = std::fs::read_to_string(path).map_err(|e| {
+        ApiError::unaccepted(
+            ErrorCode::InvalidInput,
+            RetrySemantics::DoNotRetryFixInput,
+            format!("failed reading inputs file `{}`: {e}", path.display()),
+            redactor,
+        )
+    })?;
+
+    let is_json = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|e| e.eq_ignore_ascii_case("json"))
+        .unwrap_or(false)
+        || raw.trim_start().starts_with('{');
+
+    if is_json {
+        let root: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+            ApiError::unaccepted(
+                ErrorCode::InvalidInput,
+                RetrySemantics::DoNotRetryFixInput,
+                format!("invalid JSON in inputs file `{}`: {e}", path.display()),
+                redactor,
+            )
+        })?;
+        let mut cur = &root;
+        if let Some(sec) = section {
+            for seg in sec.split('.').filter(|s| !s.is_empty()) {
+                cur = cur.get(seg).ok_or_else(|| {
+                    ApiError::unaccepted(
+                        ErrorCode::InvalidInput,
+                        RetrySemantics::DoNotRetryFixInput,
+                        format!("inputs section `{sec}` not found in `{}`", path.display()),
+                        redactor,
+                    )
+                })?;
+            }
+        } else if let Some(obj) = cur.as_object()
+            && obj.len() == 1
+            && let Some(inner) = obj.get("inputs").or_else(|| obj.get("params"))
+            && inner.is_object()
+        {
+            cur = inner;
+        }
+        let Some(map) = cur.as_object() else {
+            return Err(ApiError::unaccepted(
+                ErrorCode::InvalidInput,
+                RetrySemantics::DoNotRetryFixInput,
+                format!(
+                    "inputs target in `{}` must be a key-value map",
+                    path.display()
+                ),
+                redactor,
+            ));
+        };
+        let mut out = BTreeMap::new();
+        for (k, v) in map {
+            let tv = match v {
+                serde_json::Value::Bool(b) => TypedValue::Bool(*b),
+                serde_json::Value::Number(n) => {
+                    let Some(i) = n.as_i64() else {
+                        return Err(ApiError::unaccepted(
+                            ErrorCode::InvalidInput,
+                            RetrySemantics::DoNotRetryFixInput,
+                            format!("input `{k}` must be an integer, bool, string, or string_list"),
+                            redactor,
+                        ));
+                    };
+                    TypedValue::Int(i)
+                }
+                serde_json::Value::String(s) => TypedValue::String(s.clone()),
+                serde_json::Value::Array(arr) => {
+                    let mut items = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let Some(s) = item.as_str() else {
+                            return Err(ApiError::unaccepted(
+                                ErrorCode::InvalidInput,
+                                RetrySemantics::DoNotRetryFixInput,
+                                format!("array input `{k}` must contain only strings"),
+                                redactor,
+                            ));
+                        };
+                        items.push(s.to_string());
+                    }
+                    TypedValue::List(items)
+                }
+                _ => {
+                    return Err(ApiError::unaccepted(
+                        ErrorCode::InvalidInput,
+                        RetrySemantics::DoNotRetryFixInput,
+                        format!("unsupported JSON value type for input `{k}`"),
+                        redactor,
+                    ));
+                }
+            };
+            out.insert(k.clone(), tv);
+        }
+        Ok(out)
+    } else {
+        let root: toml::Value = toml::from_str(&raw).map_err(|e| {
+            ApiError::unaccepted(
+                ErrorCode::InvalidInput,
+                RetrySemantics::DoNotRetryFixInput,
+                format!("invalid TOML in inputs file `{}`: {e}", path.display()),
+                redactor,
+            )
+        })?;
+        let mut cur = &root;
+        if let Some(sec) = section {
+            for seg in sec.split('.').filter(|s| !s.is_empty()) {
+                cur = cur.get(seg).ok_or_else(|| {
+                    ApiError::unaccepted(
+                        ErrorCode::InvalidInput,
+                        RetrySemantics::DoNotRetryFixInput,
+                        format!("inputs section `{sec}` not found in `{}`", path.display()),
+                        redactor,
+                    )
+                })?;
+            }
+        } else if let Some(tbl) = cur.as_table()
+            && tbl.len() == 1
+            && let Some(inner) = tbl.get("inputs").or_else(|| tbl.get("params"))
+            && inner.is_table()
+        {
+            cur = inner;
+        }
+        let Some(tbl) = cur.as_table() else {
+            return Err(ApiError::unaccepted(
+                ErrorCode::InvalidInput,
+                RetrySemantics::DoNotRetryFixInput,
+                format!("inputs target in `{}` must be a TOML table", path.display()),
+                redactor,
+            ));
+        };
+        let mut out = BTreeMap::new();
+        for (k, v) in tbl {
+            let tv = match v {
+                toml::Value::Boolean(b) => TypedValue::Bool(*b),
+                toml::Value::Integer(i) => TypedValue::Int(*i),
+                toml::Value::String(s) => TypedValue::String(s.clone()),
+                toml::Value::Array(arr) => {
+                    let mut items = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let Some(s) = item.as_str() else {
+                            return Err(ApiError::unaccepted(
+                                ErrorCode::InvalidInput,
+                                RetrySemantics::DoNotRetryFixInput,
+                                format!("array input `{k}` must contain only strings"),
+                                redactor,
+                            ));
+                        };
+                        items.push(s.to_string());
+                    }
+                    TypedValue::List(items)
+                }
+                _ => {
+                    return Err(ApiError::unaccepted(
+                        ErrorCode::InvalidInput,
+                        RetrySemantics::DoNotRetryFixInput,
+                        format!(
+                            "unsupported TOML value type for input `{k}` (use `--inputs-section` for nested tables)"
+                        ),
+                        redactor,
+                    ));
+                }
+            };
+            out.insert(k.clone(), tv);
+        }
+        Ok(out)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum ManagementCommand {
@@ -29,12 +210,38 @@ pub enum ManagementCommand {
         catalog_dir: PathBuf,
         instance: Option<String>,
     },
+    AdoptPlanWithParams {
+        catalog_dir: PathBuf,
+        instance: Option<String>,
+        params: BTreeMap<String, TypedValue>,
+    },
+    ConfigPlan {
+        instance_id: String,
+        catalog_dir: PathBuf,
+        params: BTreeMap<String, TypedValue>,
+    },
+    UpgradePlan {
+        instance_id: String,
+        catalog_dir: PathBuf,
+        to_version: String,
+        component: Option<String>,
+        params: BTreeMap<String, TypedValue>,
+    },
     Apply {
         plan_id: String,
         target_override: Option<String>,
     },
     Detach {
         instance_id: String,
+    },
+    DetachWithHandback {
+        instance_id: String,
+        handback_legacy: bool,
+    },
+    Uninstall {
+        instance_id: String,
+        purge: bool,
+        approve_purge: bool,
     },
     Verify,
     History,
@@ -52,6 +259,16 @@ pub enum ManagementCommand {
         dir: PathBuf,
         dry_run: bool,
         restore_backup: bool,
+    },
+    CatalogFetch {
+        base_url: String,
+        revision: String,
+        recipe_id: String,
+        out_dir: PathBuf,
+        cache_dir: Option<PathBuf>,
+        max_bytes: usize,
+        max_requests: usize,
+        timeout_secs: u64,
     },
     RecipeInit {
         dir: PathBuf,
@@ -75,6 +292,26 @@ pub enum ManagementCommand {
         live: bool,
     },
     ServiceNginxTopology,
+    ServiceStatus {
+        instance_id: String,
+    },
+    ServiceLogs {
+        instance_id: String,
+        lines: usize,
+    },
+    ServiceProbe {
+        instance_id: String,
+    },
+    ServiceDiff {
+        instance_id: String,
+        catalog_dir: Option<PathBuf>,
+        to_version: Option<String>,
+        params: BTreeMap<String, TypedValue>,
+    },
+    ServiceLifecycle {
+        instance_id: String,
+        action: ServiceLifecycleAction,
+    },
     BundlePack {
         catalog_dir: PathBuf,
         recipe_id: String,
@@ -88,6 +325,12 @@ pub enum ManagementCommand {
     BundleInstall {
         bundle_path: PathBuf,
         instance_id: Option<String>,
+        data_verified_ready: bool,
+    },
+    BundleInstallWithParams {
+        bundle_path: PathBuf,
+        instance_id: Option<String>,
+        params: BTreeMap<String, TypedValue>,
         data_verified_ready: bool,
     },
     BackupRestore {
@@ -238,6 +481,67 @@ impl<B: HostBackend> ManagementService<B> {
                     self.render_response::<Plan>(ApiResponse::failure(req_id, e), |_| String::new())
                 }
             },
+            ManagementCommand::AdoptPlanWithParams {
+                catalog_dir,
+                instance,
+                params,
+            } => match self.make_req((catalog_dir, instance, params), false) {
+                Ok(req) => {
+                    let resp = self.engine.plan_adopt_with_params(&req);
+                    self.render_response(resp, format_plan_text)
+                }
+                Err(e) => {
+                    self.render_response::<Plan>(ApiResponse::failure(req_id, e), |_| String::new())
+                }
+            },
+            ManagementCommand::ConfigPlan {
+                instance_id,
+                catalog_dir,
+                params,
+            } => match self.make_req(
+                (
+                    instance_id,
+                    catalog_dir,
+                    PlanAction::Configure,
+                    None,
+                    None,
+                    params,
+                ),
+                false,
+            ) {
+                Ok(req) => {
+                    let resp = self.engine.plan_mutation(&req);
+                    self.render_response(resp, format_plan_text)
+                }
+                Err(e) => {
+                    self.render_response::<Plan>(ApiResponse::failure(req_id, e), |_| String::new())
+                }
+            },
+            ManagementCommand::UpgradePlan {
+                instance_id,
+                catalog_dir,
+                to_version,
+                component,
+                params,
+            } => match self.make_req(
+                (
+                    instance_id,
+                    catalog_dir,
+                    PlanAction::Upgrade,
+                    Some(to_version),
+                    component,
+                    params,
+                ),
+                false,
+            ) {
+                Ok(req) => {
+                    let resp = self.engine.plan_mutation(&req);
+                    self.render_response(resp, format_plan_text)
+                }
+                Err(e) => {
+                    self.render_response::<Plan>(ApiResponse::failure(req_id, e), |_| String::new())
+                }
+            },
             ManagementCommand::Apply {
                 plan_id,
                 target_override,
@@ -256,6 +560,39 @@ impl<B: HostBackend> ManagementService<B> {
                 }
                 Err(e) => self
                     .render_response::<Receipt>(ApiResponse::failure(req_id, e), |_| String::new()),
+            },
+            ManagementCommand::DetachWithHandback {
+                instance_id,
+                handback_legacy,
+            } => match self.make_req((instance_id, handback_legacy), true) {
+                Ok(req) => {
+                    let resp = self.engine.detach_instance_with_handback(&req);
+                    self.render_response(resp, format_receipt_text)
+                }
+                Err(e) => self
+                    .render_response::<Receipt>(ApiResponse::failure(req_id, e), |_| String::new()),
+            },
+            ManagementCommand::Uninstall {
+                instance_id,
+                purge,
+                approve_purge,
+            } => match self.make_req((instance_id, purge, approve_purge), true) {
+                Ok(req) => {
+                    let resp = self.engine.uninstall(&req);
+                    self.render_response(resp, |u: &UninstallReport| {
+                        format!(
+                            "uninstalled instance={} removed={} preserved={} purged={}",
+                            u.instance_id,
+                            u.removed_managed_files.len(),
+                            u.preserved_persistent_paths.len(),
+                            u.purged_persistent_items.len()
+                        )
+                    })
+                }
+                Err(e) => self
+                    .render_response::<UninstallReport>(ApiResponse::failure(req_id, e), |_| {
+                        String::new()
+                    }),
             },
             ManagementCommand::Verify => match self.make_req((), false) {
                 Ok(req) => {
@@ -386,6 +723,49 @@ impl<B: HostBackend> ManagementService<B> {
                             |_| String::new(),
                         ),
                     }
+                }
+            }
+            ManagementCommand::CatalogFetch {
+                base_url,
+                revision,
+                recipe_id,
+                out_dir,
+                cache_dir,
+                max_bytes,
+                max_requests,
+                timeout_secs,
+            } => {
+                let cas_dir = cache_dir
+                    .unwrap_or_else(|| self.engine.paths.var_lib_keel_dir().join("catalog-cas"));
+                let budget = SelectiveFetchBudget {
+                    max_files: max_requests,
+                    max_single_file_bytes: max_bytes,
+                    max_total_bytes: max_bytes,
+                    timeout_secs,
+                };
+                match selective_fetch_recipe_http(
+                    &base_url,
+                    &revision,
+                    &recipe_id,
+                    &budget,
+                    &cas_dir,
+                    &out_dir,
+                    &self.engine.redactor,
+                ) {
+                    Ok(rep) => self.render_response(ApiResponse::success(req_id, rep), |r| {
+                        format!(
+                            "fetched recipe={} revision={} bytes={} requests={} staged={}",
+                            r.selected_recipe_id,
+                            r.pinned_revision,
+                            r.total_bytes,
+                            r.requests.len(),
+                            r.staged_catalog_dir
+                        )
+                    }),
+                    Err(e) => self.render_response::<SelectiveFetchReport>(
+                        ApiResponse::failure(req_id, e),
+                        |_| String::new(),
+                    ),
                 }
             }
             ManagementCommand::RecipeInit { dir, driver } => {
@@ -580,6 +960,99 @@ impl<B: HostBackend> ManagementService<B> {
                     ),
                 }
             }
+            ManagementCommand::ServiceStatus { instance_id } => {
+                match self.make_req(instance_id, false) {
+                    Ok(req) => {
+                        let resp = self.engine.service_status(&req);
+                        self.render_response(resp, |s: &InstanceStatusReport| {
+                            format!(
+                                "instance={} observed={:?} active={:?} committed={} desired={}",
+                                s.instance_id,
+                                s.live_observed.state,
+                                s.live_observed.active_state,
+                                s.last_committed.is_some(),
+                                s.desired.is_some()
+                            )
+                        })
+                    }
+                    Err(e) => self.render_response::<InstanceStatusReport>(
+                        ApiResponse::failure(req_id, e),
+                        |_| String::new(),
+                    ),
+                }
+            }
+            ManagementCommand::ServiceLogs { instance_id, lines } => {
+                match self.make_req((instance_id, lines), false) {
+                    Ok(req) => {
+                        let resp = self.engine.service_logs(&req);
+                        self.render_response(resp, |l: &InstanceLogsReport| {
+                            format!(
+                                "instance={} lines={} truncated={}\n{}",
+                                l.instance_id,
+                                l.lines_requested,
+                                l.truncated,
+                                l.redacted_log_output
+                            )
+                        })
+                    }
+                    Err(e) => self.render_response::<InstanceLogsReport>(
+                        ApiResponse::failure(req_id, e),
+                        |_| String::new(),
+                    ),
+                }
+            }
+            ManagementCommand::ServiceProbe { instance_id } => {
+                match self.make_req(instance_id, false) {
+                    Ok(req) => {
+                        let resp = self.engine.service_probe(&req);
+                        self.render_response(resp, |p: &InstanceProbeReport| {
+                            format!(
+                                "instance={} all_passed={} probes={}",
+                                p.instance_id,
+                                p.all_passed,
+                                p.outcomes.len()
+                            )
+                        })
+                    }
+                    Err(e) => self.render_response::<InstanceProbeReport>(
+                        ApiResponse::failure(req_id, e),
+                        |_| String::new(),
+                    ),
+                }
+            }
+            ManagementCommand::ServiceDiff {
+                instance_id,
+                catalog_dir,
+                to_version,
+                params,
+            } => match self.make_req((instance_id, catalog_dir, to_version, params), false) {
+                Ok(req) => {
+                    let resp = self.engine.service_diff(&req);
+                    self.render_response(resp, |d: &DiffReport| {
+                        format!(
+                            "instance={} changed_axes={} diffs={}",
+                            d.instance_id,
+                            d.changed_axes.len(),
+                            d.diffs.len()
+                        )
+                    })
+                }
+                Err(e) => self
+                    .render_response::<DiffReport>(ApiResponse::failure(req_id, e), |_| {
+                        String::new()
+                    }),
+            },
+            ManagementCommand::ServiceLifecycle {
+                instance_id,
+                action,
+            } => match self.make_req((instance_id, action), true) {
+                Ok(req) => {
+                    let resp = self.engine.service_lifecycle_action(&req);
+                    self.render_response(resp, format_receipt_text)
+                }
+                Err(e) => self
+                    .render_response::<Receipt>(ApiResponse::failure(req_id, e), |_| String::new()),
+            },
             ManagementCommand::BundlePack {
                 catalog_dir,
                 recipe_id,
@@ -640,6 +1113,17 @@ impl<B: HostBackend> ManagementService<B> {
                 bundle_path,
                 instance_id,
                 data_verified_ready,
+            } => self.execute(ManagementCommand::BundleInstallWithParams {
+                bundle_path,
+                instance_id,
+                params: BTreeMap::new(),
+                data_verified_ready,
+            }),
+            ManagementCommand::BundleInstallWithParams {
+                bundle_path,
+                instance_id,
+                params,
+                data_verified_ready,
             } => {
                 let host_info = self.engine.backend.detect_host(&self.engine.paths);
                 let stage = std::env::temp_dir().join(format!("keel-install-{}", Uuid::new_v4()));
@@ -649,14 +1133,21 @@ impl<B: HostBackend> ManagementService<B> {
                     &stage,
                     &self.engine.redactor,
                 );
+                let str_overrides: BTreeMap<String, String> = params
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.as_display_string()))
+                    .collect();
                 let res = match extracted {
-                    Ok((_m, staged_recipe_dir)) => fresh_install_from_recipe_dir(
+                    Ok((_m, staged_recipe_dir)) => fresh_install_from_recipe_dir_with_context(
                         &self.engine.paths,
                         &self.engine.backend,
                         &staged_recipe_dir,
                         instance_id.as_deref(),
-                        &std::collections::BTreeMap::new(),
+                        &str_overrides,
                         data_verified_ready,
+                        self.idempotency_key.as_deref(),
+                        Some(self.principal.as_str()),
+                        None,
                         &self.engine.redactor,
                     ),
                     Err(e) => Err(e),
@@ -798,12 +1289,91 @@ impl<B: HostBackend> ManagementService<B> {
                 timeout_ms,
                 &self.engine.redactor,
             ) {
-                Ok(rep) => self.render_response(ApiResponse::success(req_id, rep), |r| {
-                    format!(
-                        "fleet_rollout batch={} all_succeeded={} halted_at={:?}",
-                        r.batch_id, r.all_succeeded, r.halted_at_target
-                    )
-                }),
+                Ok(rep) => {
+                    let fmt_rep = |r: &FleetBatchRolloutReport| {
+                        let summary = r
+                            .targets
+                            .iter()
+                            .map(|t| format!("{}:{:?}", t.target_id, t.state))
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        format!(
+                            "fleet_rollout batch={} all_succeeded={} halted_at={:?} targets=[{}]",
+                            r.batch_id, r.all_succeeded, r.halted_at_target, summary
+                        )
+                    };
+                    if rep.all_succeeded {
+                        self.render_response(ApiResponse::success(req_id, rep), fmt_rep)
+                    } else {
+                        let halted_rec = rep
+                            .halted_at_target
+                            .as_deref()
+                            .and_then(|id| rep.targets.iter().find(|t| t.target_id == id))
+                            .or_else(|| {
+                                rep.targets
+                                    .iter()
+                                    .find(|t| t.state != TargetRolloutState::Succeeded)
+                            });
+                        let err = match halted_rec.map(|t| {
+                            (
+                                t.state,
+                                t.target_id.as_str(),
+                                t.detail.as_str(),
+                                t.operation_id
+                                    .clone()
+                                    .unwrap_or_else(|| rep.batch_id.clone()),
+                            )
+                        }) {
+                            Some((
+                                TargetRolloutState::UnknownOutcomeQueryRequired,
+                                tid,
+                                detail,
+                                op_id,
+                            )) => ApiError::accepted_unknown(
+                                ErrorCode::TransportOrTargetUnavailable,
+                                op_id,
+                                format!(
+                                    "fleet rollout `{}` halted at `{tid}` with unresolved outcome: {detail}",
+                                    rep.batch_id
+                                ),
+                                &self.engine.redactor,
+                            ),
+                            Some((
+                                TargetRolloutState::TrustVerificationRequired,
+                                tid,
+                                detail,
+                                _,
+                            )) => ApiError::unaccepted(
+                                ErrorCode::PlanBindingMismatch,
+                                RetrySemantics::DoNotRetryFixInput,
+                                format!(
+                                    "fleet rollout `{}` halted at `{tid}` due to trust epoch/identity mismatch: {detail}",
+                                    rep.batch_id
+                                ),
+                                &self.engine.redactor,
+                            ),
+                            Some((_, tid, detail, _)) => ApiError::unaccepted(
+                                ErrorCode::ConflictOrDrift,
+                                RetrySemantics::DoNotRetryFixInput,
+                                format!(
+                                    "fleet rollout `{}` halted at `{tid}`: {detail}",
+                                    rep.batch_id
+                                ),
+                                &self.engine.redactor,
+                            ),
+                            None => ApiError::unaccepted(
+                                ErrorCode::ConflictOrDrift,
+                                RetrySemantics::DoNotRetryFixInput,
+                                format!("fleet rollout `{}` did not succeed", rep.batch_id),
+                                &self.engine.redactor,
+                            ),
+                        };
+                        self.render_response(
+                            ApiResponse::failure_with_data(req_id, rep, err),
+                            fmt_rep,
+                        )
+                    }
+                }
                 Err(e) => self.render_response::<FleetBatchRolloutReport>(
                     ApiResponse::failure(req_id, e),
                     |_| String::new(),
@@ -855,10 +1425,19 @@ impl<B: HostBackend> ManagementService<B> {
     ) -> ExecutionOutcome {
         let json_output = resp.to_redacted_json(&self.engine.redactor);
         let error_code = resp.error.as_ref().map(|e| e.code);
-        let text_output = if let Some(data) = &resp.data {
-            self.engine.redactor.redact_str(&fmt_ok(data))
-        } else if let Some(err) = &resp.error {
-            self.engine.redactor.redact_str(&format!(
+        let text_output = match (&resp.data, &resp.error) {
+            (Some(data), None) => self.engine.redactor.redact_str(&fmt_ok(data)),
+            (Some(data), Some(err)) => self.engine.redactor.redact_str(&format!(
+                "{}\nerror[{}] (acceptance={:?}, retry={:?}): {}",
+                fmt_ok(data),
+                serde_json::to_string(&err.code)
+                    .unwrap_or_default()
+                    .trim_matches('"'),
+                err.acceptance,
+                err.retry,
+                err.message
+            )),
+            (None, Some(err)) => self.engine.redactor.redact_str(&format!(
                 "error[{}] (acceptance={:?}, retry={:?}): {}",
                 serde_json::to_string(&err.code)
                     .unwrap_or_default()
@@ -866,9 +1445,8 @@ impl<B: HostBackend> ManagementService<B> {
                 err.acceptance,
                 err.retry,
                 err.message
-            ))
-        } else {
-            String::new()
+            )),
+            (None, None) => String::new(),
         };
 
         ExecutionOutcome {

@@ -13,11 +13,11 @@ pub use diff::{
     ChangeAxis, CompensationCeiling, DiffReport, ResourceDiff, compute_three_axis_diff,
 };
 pub use model::{
-    Capability, Claim, ClaimAuthority, ClaimOrigin, Component, CoreError, DestroyAuthority,
-    DriverKind, ExecutionScope, HealthProbeKind, HealthProbeSpec, Host, Instance, Observation,
-    ObservationState, Operation, OperationStatus, Plan, PlanAction, PlanBinding, PlanStep, Receipt,
-    Resource, ResourceKind, ResourceWriteMode, RollbackTier, SecretRef, StepExecutionRecord,
-    TypedValue, UpgradeAuthority,
+    ActionExecutor, Capability, Claim, ClaimAuthority, ClaimOrigin, Component, CoreError,
+    DestroyAuthority, DriverKind, ExecutionScope, HealthProbeKind, HealthProbeSpec, Host, Instance,
+    InstanceBinding, Observation, ObservationState, Operation, OperationStatus, Plan, PlanAction,
+    PlanBinding, PlanStep, Receipt, Resource, ResourceKind, ResourceWriteMode, RollbackTier,
+    SecretRef, StepExecutionRecord, TypedValue, UpgradeAuthority,
 };
 pub use recipe::{
     ArtifactSourceKind, ArtifactSourceSpec, CatalogDoctorReport, CatalogInitMode,
@@ -25,7 +25,8 @@ pub use recipe::{
     LintSeverity, MigrationReport, MountSpec, NativeFileSpec, PersistentResourceSpec,
     RecipeComponentSpec, RecipeManifest, RecipeTestReport, TimerOwnershipSpec, UninstallPolicySpec,
     UpgradePolicySpec, doctor_catalog, init_catalog, init_recipe_scaffold, lint_catalog,
-    lint_recipe_dir, load_catalog, migrate_catalog, restore_catalog_backup, test_catalog_recipes,
+    lint_recipe_dir, load_catalog, migrate_catalog, resolve_instance_binding,
+    restore_catalog_backup, test_catalog_recipes,
 };
 pub use schema::export_all_schemas;
 pub use version::{

@@ -74,6 +74,19 @@ pub enum ExecutionScope {
 pub enum ClaimOrigin {
     Inherited,
     ManagedCreated,
+    UpstreamCreated,
+    SharedReference,
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionExecutor {
+    LocalDriver,
+    UpstreamAdapter,
+    ObserveOnly,
+    Denied,
 }
 
 #[derive(
@@ -221,6 +234,46 @@ pub struct Instance {
     pub secret_refs: BTreeMap<String, SecretRef>,
     #[serde(default)]
     pub components: Vec<Component>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<ClaimOrigin>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub action_executors: BTreeMap<String, ActionExecutor>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InstanceBinding {
+    pub instance_id: String,
+    pub recipe_id: String,
+    pub recipe_version: String,
+    pub recipe_spec_digest: String,
+    pub app_version: String,
+    pub driver: DriverKind,
+    pub scope: ExecutionScope,
+    #[serde(default)]
+    pub service_user: Option<String>,
+    pub origin: ClaimOrigin,
+    pub upgrade_authority: UpgradeAuthority,
+    #[serde(default)]
+    pub action_executors: BTreeMap<String, ActionExecutor>,
+    #[serde(default)]
+    pub params: BTreeMap<String, TypedValue>,
+    /// Map of rendered absolute `target_path` -> `(rendered_content_sha256, shared_ingress_consumer)`
+    #[serde(default)]
+    pub rendered_files: BTreeMap<String, (String, bool)>,
+    /// Sealed rendered file bodies (`target_path` -> `rendered_body`) matching `rendered_files` SHA-256 digests
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rendered_file_contents: BTreeMap<String, String>,
+    #[serde(default)]
+    pub rendered_components: Vec<Component>,
+    #[serde(default)]
+    pub rendered_compose_projects: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub rendered_timers: Vec<String>,
+    #[serde(default)]
+    pub rendered_persistent_paths: Vec<String>,
+    #[serde(default)]
+    pub rendered_probes: Vec<HealthProbeSpec>,
 }
 
 #[derive(
@@ -306,10 +359,10 @@ impl Claim {
                 self.resource_id, shared_ref_count
             )));
         }
-        if self.origin == ClaimOrigin::Inherited || !self.destroy_permitted {
+        if self.origin != ClaimOrigin::ManagedCreated || !self.destroy_permitted {
             return Err(CoreError::DestroyDenied(format!(
-                "inherited or non-destructible claim `{}` cannot destroy underlying resource `{}`",
-                self.claim_id, self.resource_id
+                "non-managed or non-destructible claim `{}` (origin={:?}) cannot destroy underlying resource `{}`",
+                self.claim_id, self.origin, self.resource_id
             )));
         }
         if self.creation_proof.as_deref().unwrap_or("").is_empty() {
@@ -445,6 +498,14 @@ pub struct PlanStep {
     pub target_resource: String,
     pub mutates_business_state: bool,
     pub reversible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_pre_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_binding: Option<InstanceBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_component: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

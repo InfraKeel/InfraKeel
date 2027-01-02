@@ -502,24 +502,62 @@ impl SystemdDriver {
                 }
             }
         } else if live_systemctl && paths.root == Path::new("/") {
-            let mut args = Vec::new();
+            let mut sys_args = Vec::new();
             if resolved_scope == ExecutionScope::User {
-                args.push("--user".to_string());
+                sys_args.push("--user".to_string());
             }
-            args.extend([
+            sys_args.extend([
                 "show".to_string(),
                 unit_name.to_string(),
                 "--property=ActiveState,SubState,MainPID,ActiveEnterTimestamp,UnitFileState"
                     .to_string(),
             ]);
-            let mut spec = BoundedCommandSpec::new("/usr/bin/systemctl", args, "/");
-            if let (ExecutionScope::User, Some(u)) = (resolved_scope, resolved_user.as_deref())
-                && let Some(uid) = lookup_unix_uid(u)
+            let spec_opt = if let (ExecutionScope::User, Some(u)) =
+                (resolved_scope, resolved_user.as_deref())
             {
-                spec.extra_env
-                    .insert("XDG_RUNTIME_DIR".to_string(), format!("/run/user/{uid}"));
-            }
-            if let Ok(out) = run_bounded_command(&spec, redactor) {
+                if let Some(uid) = lookup_unix_uid(u) {
+                    let bus_path = PathBuf::from(format!("/run/user/{uid}/bus"));
+                    if !bus_path.exists() {
+                        // Never wake up an inactive user session bus during read-only observation!
+                        None
+                    } else if crate::bundle_restore::is_process_euid_root()
+                        && uid != 0
+                        && Path::new("/usr/sbin/runuser").is_file()
+                    {
+                        let mut ru_args = vec![
+                            "-u".to_string(),
+                            u.to_string(),
+                            "--".to_string(),
+                            "/usr/bin/systemctl".to_string(),
+                        ];
+                        ru_args.extend(sys_args);
+                        let mut s = BoundedCommandSpec::new("/usr/sbin/runuser", ru_args, "/");
+                        s.extra_env
+                            .insert("XDG_RUNTIME_DIR".to_string(), format!("/run/user/{uid}"));
+                        s.extra_env.insert(
+                            "DBUS_SESSION_BUS_ADDRESS".to_string(),
+                            format!("unix:path=/run/user/{uid}/bus"),
+                        );
+                        Some(s)
+                    } else {
+                        let mut s = BoundedCommandSpec::new("/usr/bin/systemctl", sys_args, "/");
+                        s.extra_env
+                            .insert("XDG_RUNTIME_DIR".to_string(), format!("/run/user/{uid}"));
+                        s.extra_env.insert(
+                            "DBUS_SESSION_BUS_ADDRESS".to_string(),
+                            format!("unix:path=/run/user/{uid}/bus"),
+                        );
+                        Some(s)
+                    }
+                } else {
+                    None
+                }
+            } else {
+                Some(BoundedCommandSpec::new("/usr/bin/systemctl", sys_args, "/"))
+            };
+            if let Some(spec) = spec_opt
+                && let Ok(out) = run_bounded_command(&spec, redactor)
+            {
                 if out.timed_out {
                     details.insert("reason".to_string(), "systemd_timeout".to_string());
                     return SystemdUnitInspection {

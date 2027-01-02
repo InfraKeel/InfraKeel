@@ -503,18 +503,19 @@ consistency_group = "cms-primary"
         assert_eq!(mode, 0o600);
     }
 
-    // Now that stateful data is verified ready, installing & starting the dependent service succeeds!
+    // Now that stateful data has a verified restore proof on disk (generation=1 from restore operation chain),
+    // installing & starting the dependent service succeeds even with `data_verified_ready = false` (`K33`/`F6`), advancing generation to 2!
     let inst_ok = fresh_install_from_recipe_dir(
         &paths,
         &backend,
         &recipe_dir,
         None,
         &BTreeMap::new(),
-        true,
+        false,
         &redactor,
     )
     .unwrap();
-    assert_eq!(inst_ok.generation, 1);
+    assert_eq!(inst_ok.generation, 2);
 
     // 6. K34: Reinstalled host identity & trust epoch rotation updates epoch (`1 -> 2`)
     let store = StateStore::open_existing(&paths.state_db_file()).unwrap();
