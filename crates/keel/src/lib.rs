@@ -11,9 +11,11 @@ use keel_core::{
     migrate_catalog, restore_catalog_backup, test_catalog_recipes,
 };
 use keel_host::{
-    DerivedHostLock, DetectedHostInfo, HistoryReport, HostBackend, HostEngine, HostPaths,
-    InspectReport, LinuxHostBackend, NginxDriver, NginxTopologyReport, SystemdDriver,
-    SystemdUnitInspection, VerifyReport,
+    DerivedHostLock, DetectedHostInfo, FreshInstallReport, HistoryReport, HostBackend, HostEngine,
+    HostMetaRecord, HostPaths, InspectReport, LinuxHostBackend, NginxDriver, NginxTopologyReport,
+    OfflineBundleManifest, StateStore, StatefulRestoreReport, SystemdDriver, SystemdUnitInspection,
+    VerifyReport, fresh_install_from_recipe_dir, pack_offline_bundle, restore_stateful_snapshot,
+    verify_and_extract_bundle,
 };
 use serde::Serialize;
 use uuid::Uuid;
@@ -71,6 +73,32 @@ pub enum ManagementCommand {
         live: bool,
     },
     ServiceNginxTopology,
+    BundlePack {
+        catalog_dir: PathBuf,
+        recipe_id: String,
+        target_arch: String,
+        out_path: PathBuf,
+    },
+    BundleVerify {
+        bundle_path: PathBuf,
+        expected_arch: String,
+    },
+    BundleInstall {
+        bundle_path: PathBuf,
+        instance_id: Option<String>,
+        data_verified_ready: bool,
+    },
+    BackupRestore {
+        snapshot_dir: PathBuf,
+        snapshot_id: String,
+        consistency_group: String,
+    },
+    HostRotateEpoch {
+        new_host_id: Option<String>,
+    },
+    HostMigrateState {
+        backup_path: PathBuf,
+    },
     HostRebuildLock,
     RequireInteractiveConfirmation,
 }
@@ -525,6 +553,181 @@ impl<B: HostBackend> ManagementService<B> {
                         ApiResponse::failure(
                             req_id,
                             ApiError::from_core(&e, &self.engine.redactor),
+                        ),
+                        |_| String::new(),
+                    ),
+                }
+            }
+            ManagementCommand::BundlePack {
+                catalog_dir,
+                recipe_id,
+                target_arch,
+                out_path,
+            } => match pack_offline_bundle(
+                &catalog_dir,
+                &recipe_id,
+                &target_arch,
+                &[],
+                &out_path,
+                &self.engine.redactor,
+            ) {
+                Ok(m) => self.render_response(ApiResponse::success(req_id, m), |m| {
+                    format!(
+                        "packed bundle={} recipe={}@{} arch={} files={}",
+                        m.bundle_id,
+                        m.recipe_id,
+                        m.recipe_version,
+                        m.target_arch,
+                        m.files.len()
+                    )
+                }),
+                Err(e) => self.render_response::<OfflineBundleManifest>(
+                    ApiResponse::failure(req_id, e),
+                    |_| String::new(),
+                ),
+            },
+            ManagementCommand::BundleVerify {
+                bundle_path,
+                expected_arch,
+            } => {
+                let stage = std::env::temp_dir().join(format!("keel-verify-{}", Uuid::new_v4()));
+                let res = verify_and_extract_bundle(
+                    &bundle_path,
+                    &expected_arch,
+                    &stage,
+                    &self.engine.redactor,
+                );
+                let _ = std::fs::remove_dir_all(&stage);
+                match res {
+                    Ok((m, _)) => self.render_response(ApiResponse::success(req_id, m), |m| {
+                        format!(
+                            "verified bundle={} recipe={} arch={} files={}",
+                            m.bundle_id,
+                            m.recipe_id,
+                            m.target_arch,
+                            m.files.len()
+                        )
+                    }),
+                    Err(e) => self.render_response::<OfflineBundleManifest>(
+                        ApiResponse::failure(req_id, e),
+                        |_| String::new(),
+                    ),
+                }
+            }
+            ManagementCommand::BundleInstall {
+                bundle_path,
+                instance_id,
+                data_verified_ready,
+            } => {
+                let host_info = self.engine.backend.detect_host(&self.engine.paths);
+                let stage = std::env::temp_dir().join(format!("keel-install-{}", Uuid::new_v4()));
+                let extracted = verify_and_extract_bundle(
+                    &bundle_path,
+                    &host_info.arch,
+                    &stage,
+                    &self.engine.redactor,
+                );
+                let res = match extracted {
+                    Ok((_m, staged_recipe_dir)) => fresh_install_from_recipe_dir(
+                        &self.engine.paths,
+                        &self.engine.backend,
+                        &staged_recipe_dir,
+                        instance_id.as_deref(),
+                        &std::collections::BTreeMap::new(),
+                        data_verified_ready,
+                        &self.engine.redactor,
+                    ),
+                    Err(e) => Err(e),
+                };
+                let _ = std::fs::remove_dir_all(&stage);
+                match res {
+                    Ok(rep) => self.render_response(ApiResponse::success(req_id, rep), |r| {
+                        format!(
+                            "installed instance={} recipe={} already_installed={} generation={}",
+                            r.instance_id, r.recipe_id, r.already_installed, r.generation
+                        )
+                    }),
+                    Err(e) => self.render_response::<FreshInstallReport>(
+                        ApiResponse::failure(req_id, e),
+                        |_| String::new(),
+                    ),
+                }
+            }
+            ManagementCommand::BackupRestore {
+                snapshot_dir,
+                snapshot_id,
+                consistency_group,
+            } => match restore_stateful_snapshot(
+                &self.engine.paths,
+                &snapshot_dir,
+                &snapshot_id,
+                &consistency_group,
+                false,
+                &self.engine.redactor,
+            ) {
+                Ok(rep) => self.render_response(ApiResponse::success(req_id, rep), |r| {
+                    format!(
+                        "restored snapshot={} group={} files={} verified_rows={}",
+                        r.snapshot_id,
+                        r.consistency_group,
+                        r.restored_paths.len(),
+                        r.verified_sqlite_rows.len()
+                    )
+                }),
+                Err(e) => self.render_response::<StatefulRestoreReport>(
+                    ApiResponse::failure(req_id, e),
+                    |_| String::new(),
+                ),
+            },
+            ManagementCommand::HostRotateEpoch { new_host_id } => {
+                let info = self.engine.backend.detect_host(&self.engine.paths);
+                match StateStore::open_or_init(
+                    &self.engine.paths.state_db_file(),
+                    &info.default_host_id,
+                    1,
+                )
+                .and_then(|s| s.rotate_host_epoch(new_host_id.as_deref()))
+                {
+                    Ok(meta) => self.render_response(ApiResponse::success(req_id, meta), |m| {
+                        format!(
+                            "rotated host={} trust_epoch={} generation={}",
+                            m.host_id, m.trust_epoch, m.generation
+                        )
+                    }),
+                    Err(msg) => self.render_response::<HostMetaRecord>(
+                        ApiResponse::failure(
+                            req_id,
+                            ApiError::unaccepted(
+                                ErrorCode::InternalHostError,
+                                RetrySemantics::DoNotRetryFixInput,
+                                msg,
+                                &self.engine.redactor,
+                            ),
+                        ),
+                        |_| String::new(),
+                    ),
+                }
+            }
+            ManagementCommand::HostMigrateState { backup_path } => {
+                let db_path = self.engine.paths.state_db_file();
+                match StateStore::open_existing(&db_path)
+                    .and_then(|s| s.upgrade_schema_v1_to_v2(&db_path, &backup_path))
+                {
+                    Ok(meta) => self.render_response(ApiResponse::success(req_id, meta), |m| {
+                        format!(
+                            "upgraded state_schema={} host={} generation={}",
+                            m.state_schema, m.host_id, m.generation
+                        )
+                    }),
+                    Err(msg) => self.render_response::<HostMetaRecord>(
+                        ApiResponse::failure(
+                            req_id,
+                            ApiError::unaccepted(
+                                ErrorCode::InternalHostError,
+                                RetrySemantics::DoNotRetryFixInput,
+                                msg,
+                                &self.engine.redactor,
+                            ),
                         ),
                         |_| String::new(),
                     ),
