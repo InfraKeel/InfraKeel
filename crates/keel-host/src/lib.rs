@@ -3,6 +3,7 @@ pub mod bundle_restore;
 pub mod drivers;
 pub mod lifecycle;
 pub mod lock;
+pub mod rpc_fleet;
 pub mod store;
 
 use std::collections::BTreeMap;
@@ -43,7 +44,14 @@ pub use lifecycle::{
     execute_uninstall, execute_upgrade_with_compensation, verify_lock_interior_baseline,
 };
 pub use lock::HostWriteLock;
-pub use store::{DerivedHostLock, HostMetaRecord, StateStore};
+pub use rpc_fleet::{
+    FLEET_INVENTORY_SCHEMA_V1, FleetBatchAuditRecord, FleetBatchRolloutReport, FleetInventory,
+    FleetStatusReport, FleetTargetRolloutRecord, FleetTargetSpec, FleetTargetStatus,
+    FleetTargetStatusRecord, FleetTransportKind, RpcEndpoint, RpcHandshakeReport, RpcMethodPayload,
+    RpcOperationLookup, RpcServerConfig, RpcWriteOutcome, TargetRolloutState,
+    fleet_query_operation, fleet_rollout_bundle, fleet_status, load_fleet_inventory,
+};
+pub use store::{DerivedHostLock, FleetAuditRecord, HostMetaRecord, StateStore};
 
 #[derive(Debug, Clone)]
 pub struct HostPaths {

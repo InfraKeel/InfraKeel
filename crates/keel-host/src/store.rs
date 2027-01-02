@@ -18,6 +18,14 @@ pub struct HostMetaRecord {
     pub frozen_reason: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetAuditRecord {
+    pub audit_id: String,
+    pub principal: String,
+    pub recorded_at_utc: String,
+    pub summary: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DerivedHostLock {
     pub schema_version: String,
@@ -188,6 +196,91 @@ impl StateStore {
             )
             .map_err(|e| format!("failed upgrading state schema to v2: {e}"))?;
         self.read_host_meta()
+    }
+
+    pub fn restore_schema_from_backup(
+        db_path: &Path,
+        backup_path: &Path,
+    ) -> Result<HostMetaRecord, String> {
+        if !backup_path.is_file() {
+            return Err(format!(
+                "rollback backup `{}` does not exist",
+                backup_path.display()
+            ));
+        }
+        let wal = Path::new(&format!("{}-wal", db_path.display())).to_path_buf();
+        let shm = Path::new(&format!("{}-shm", db_path.display())).to_path_buf();
+        let _ = fs::remove_file(&wal);
+        let _ = fs::remove_file(&shm);
+        let tmp = db_path.with_extension("rollback.tmp");
+        fs::copy(backup_path, &tmp)
+            .map_err(|e| format!("failed staging state.db rollback copy: {e}"))?;
+        fs::rename(&tmp, db_path)
+            .map_err(|e| format!("failed atomically restoring state.db from backup: {e}"))?;
+        let reopened = Self::open_existing(db_path)?;
+        reopened.read_host_meta()
+    }
+
+    pub fn record_fleet_audit(
+        &self,
+        audit_id: &str,
+        principal: &str,
+        summary: &str,
+    ) -> Result<(), String> {
+        self.conn
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS fleet_audit_log (
+                     audit_id TEXT PRIMARY KEY,
+                     principal TEXT NOT NULL,
+                     recorded_at_utc TEXT NOT NULL,
+                     summary TEXT NOT NULL
+                 );",
+            )
+            .map_err(|e| format!("failed ensuring fleet_audit_log table: {e}"))?;
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO fleet_audit_log (audit_id, principal, recorded_at_utc, summary)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![audit_id, principal, Utc::now().to_rfc3339(), summary],
+            )
+            .map_err(|e| format!("failed writing fleet_audit_log: {e}"))?;
+        Ok(())
+    }
+
+    pub fn list_fleet_audits(&self) -> Result<Vec<FleetAuditRecord>, String> {
+        let table_exists: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='fleet_audit_log'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if table_exists.is_none() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT audit_id, principal, recorded_at_utc, summary FROM fleet_audit_log ORDER BY recorded_at_utc ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(FleetAuditRecord {
+                    audit_id: r.get(0)?,
+                    principal: r.get(1)?,
+                    recorded_at_utc: r.get(2)?,
+                    summary: r.get(3)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
     }
 
     pub fn save_plan(&self, plan: &Plan) -> Result<(), String> {

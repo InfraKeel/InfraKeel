@@ -4,7 +4,8 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, ValueEnum};
 use keel::{ManagementCommand, ManagementService};
 use keel_api::SecretRedactor;
-use keel_core::{DriverKind, ExecutionScope};
+use keel_core::{Capability, DriverKind, ExecutionScope};
+use keel_host::{RpcEndpoint, RpcServerConfig};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -113,6 +114,36 @@ enum Commands {
     Host {
         #[command(subcommand)]
         sub: HostSub,
+    },
+
+    /// Restricted target-side stdio RPC endpoint for OpenSSH forced-command accounts
+    Rpc {
+        #[arg(long)]
+        stdio: bool,
+        #[arg(long, default_value = "ssh-operator")]
+        authenticated_principal: String,
+        #[arg(
+            long,
+            value_delimiter = ',',
+            default_value = "inspect,plan_adopt,apply_adopt,apply_install,detach"
+        )]
+        allowed_capabilities: Vec<CapabilityArg>,
+        #[arg(long)]
+        readonly_v0: bool,
+        #[arg(long, default_value_t = 300)]
+        max_session_secs: u64,
+        #[arg(long, default_value_t = 4)]
+        max_concurrent: usize,
+        #[arg(long, default_value_t = 0)]
+        per_request_hold_ms: u64,
+        #[arg(long)]
+        drop_response_after_commit: bool,
+    },
+
+    /// Explicit OpenSSH fleet inspection, serial rollout, and idempotency lookup
+    Fleet {
+        #[command(subcommand)]
+        sub: FleetSub,
     },
 }
 
@@ -285,10 +316,86 @@ enum HostSub {
         #[arg(long)]
         new_host_id: Option<String>,
     },
-    /// Upgrade state ledger schema from v0.1 (v1) to v0.2 (v2) with rollback backup
+    /// Upgrade state ledger schema from v0.1 (v1) to v0.2 (v2) or roll back from backup
     MigrateState {
         #[arg(long)]
         backup: PathBuf,
+        #[arg(long)]
+        rollback: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CapabilityArg {
+    Inspect,
+    PlanAdopt,
+    PlanMutate,
+    ApplyAdopt,
+    ApplyUpgrade,
+    ApplyInstall,
+    ApplyRestore,
+    ManageLifecycle,
+    Detach,
+    Uninstall,
+    PurgeData,
+    FleetDispatch,
+}
+
+impl From<CapabilityArg> for Capability {
+    fn from(v: CapabilityArg) -> Self {
+        match v {
+            CapabilityArg::Inspect => Self::Inspect,
+            CapabilityArg::PlanAdopt => Self::PlanAdopt,
+            CapabilityArg::PlanMutate => Self::PlanMutate,
+            CapabilityArg::ApplyAdopt => Self::ApplyAdopt,
+            CapabilityArg::ApplyUpgrade => Self::ApplyUpgrade,
+            CapabilityArg::ApplyInstall => Self::ApplyInstall,
+            CapabilityArg::ApplyRestore => Self::ApplyRestore,
+            CapabilityArg::ManageLifecycle => Self::ManageLifecycle,
+            CapabilityArg::Detach => Self::Detach,
+            CapabilityArg::Uninstall => Self::Uninstall,
+            CapabilityArg::PurgeData => Self::PurgeData,
+            CapabilityArg::FleetDispatch => Self::FleetDispatch,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum FleetSub {
+    /// Query status across explicitly registered SSH targets
+    Status {
+        #[arg(long)]
+        inventory: PathBuf,
+        #[arg(long, value_delimiter = ',')]
+        targets: Vec<String>,
+        #[arg(long, default_value_t = 10000)]
+        timeout_ms: u64,
+    },
+    /// Execute a serial bundle rollout across registered targets (halts immediately on failure/unknown)
+    RolloutBundle {
+        #[arg(long)]
+        inventory: PathBuf,
+        #[arg(long, value_delimiter = ',')]
+        targets: Vec<String>,
+        #[arg(long)]
+        batch_id: String,
+        #[arg(long)]
+        remote_bundle: PathBuf,
+        #[arg(long)]
+        instance: Option<String>,
+        #[arg(long, default_value_t = 15000)]
+        timeout_ms: u64,
+    },
+    /// Query a target by original idempotency key after disconnect or initiator restart
+    QueryOperation {
+        #[arg(long)]
+        inventory: PathBuf,
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        idempotency_key: String,
+        #[arg(long, default_value_t = 10000)]
+        timeout_ms: u64,
     },
 }
 
@@ -327,7 +434,7 @@ fn main() -> ExitCode {
         .principal
         .or_else(|| std::env::var("KEEL_PRINCIPAL").ok())
         .unwrap_or_else(|| "local-operator".to_string());
-    let mut service = ManagementService::new_linux(root, principal, redactor);
+    let mut service = ManagementService::new_linux(root.clone(), principal, redactor);
     service.idempotency_key = cli.idempotency_key;
 
     let cmd = match cli.command {
@@ -444,8 +551,75 @@ fn main() -> ExitCode {
             HostSub::RotateEpoch { new_host_id } => {
                 ManagementCommand::HostRotateEpoch { new_host_id }
             }
-            HostSub::MigrateState { backup } => ManagementCommand::HostMigrateState {
+            HostSub::MigrateState { backup, rollback } => ManagementCommand::HostMigrateState {
                 backup_path: backup,
+                rollback,
+            },
+        },
+        Commands::Rpc {
+            stdio,
+            authenticated_principal,
+            allowed_capabilities,
+            readonly_v0,
+            max_session_secs,
+            max_concurrent,
+            per_request_hold_ms,
+            drop_response_after_commit,
+        } => {
+            if !stdio {
+                eprintln!(
+                    "error: `keel rpc` requires `--stdio` (fixed OpenSSH forced-command transport)"
+                );
+                return ExitCode::from(10);
+            }
+            let cfg = RpcServerConfig {
+                authenticated_principal,
+                allowed_capabilities: allowed_capabilities.into_iter().map(Into::into).collect(),
+                readonly_v0,
+                max_session_secs,
+                max_concurrent,
+                per_request_hold_ms,
+                drop_response_after_commit,
+            };
+            let ep = RpcEndpoint::new_linux(root, cfg, SecretRedactor::new());
+            let code = ep.serve_stdio();
+            return ExitCode::from(code.clamp(0, 255) as u8);
+        }
+        Commands::Fleet { sub } => match sub {
+            FleetSub::Status {
+                inventory,
+                targets,
+                timeout_ms,
+            } => ManagementCommand::FleetStatus {
+                inventory_path: inventory,
+                targets,
+                timeout_ms,
+            },
+            FleetSub::RolloutBundle {
+                inventory,
+                targets,
+                batch_id,
+                remote_bundle,
+                instance,
+                timeout_ms,
+            } => ManagementCommand::FleetRolloutBundle {
+                inventory_path: inventory,
+                targets,
+                batch_id,
+                remote_bundle_path: remote_bundle,
+                instance_id: instance,
+                timeout_ms,
+            },
+            FleetSub::QueryOperation {
+                inventory,
+                target,
+                idempotency_key,
+                timeout_ms,
+            } => ManagementCommand::FleetQueryOperation {
+                inventory_path: inventory,
+                target_id: target,
+                idempotency_key,
+                timeout_ms,
             },
         },
     };

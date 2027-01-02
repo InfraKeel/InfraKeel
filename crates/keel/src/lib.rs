@@ -11,10 +11,12 @@ use keel_core::{
     migrate_catalog, restore_catalog_backup, test_catalog_recipes,
 };
 use keel_host::{
-    DerivedHostLock, DetectedHostInfo, FreshInstallReport, HistoryReport, HostBackend, HostEngine,
-    HostMetaRecord, HostPaths, InspectReport, LinuxHostBackend, NginxDriver, NginxTopologyReport,
-    OfflineBundleManifest, StateStore, StatefulRestoreReport, SystemdDriver, SystemdUnitInspection,
-    VerifyReport, fresh_install_from_recipe_dir, pack_offline_bundle, restore_stateful_snapshot,
+    DerivedHostLock, DetectedHostInfo, FleetBatchRolloutReport, FleetStatusReport,
+    FreshInstallReport, HistoryReport, HostBackend, HostEngine, HostMetaRecord, HostPaths,
+    InspectReport, LinuxHostBackend, NginxDriver, NginxTopologyReport, OfflineBundleManifest,
+    RpcOperationLookup, StateStore, StatefulRestoreReport, SystemdDriver, SystemdUnitInspection,
+    VerifyReport, fleet_query_operation, fleet_rollout_bundle, fleet_status,
+    fresh_install_from_recipe_dir, pack_offline_bundle, restore_stateful_snapshot,
     verify_and_extract_bundle,
 };
 use serde::Serialize;
@@ -98,8 +100,28 @@ pub enum ManagementCommand {
     },
     HostMigrateState {
         backup_path: PathBuf,
+        rollback: bool,
     },
     HostRebuildLock,
+    FleetStatus {
+        inventory_path: PathBuf,
+        targets: Vec<String>,
+        timeout_ms: u64,
+    },
+    FleetRolloutBundle {
+        inventory_path: PathBuf,
+        targets: Vec<String>,
+        batch_id: String,
+        remote_bundle_path: PathBuf,
+        instance_id: Option<String>,
+        timeout_ms: u64,
+    },
+    FleetQueryOperation {
+        inventory_path: PathBuf,
+        target_id: String,
+        idempotency_key: String,
+        timeout_ms: u64,
+    },
     RequireInteractiveConfirmation,
 }
 
@@ -708,14 +730,21 @@ impl<B: HostBackend> ManagementService<B> {
                     ),
                 }
             }
-            ManagementCommand::HostMigrateState { backup_path } => {
+            ManagementCommand::HostMigrateState {
+                backup_path,
+                rollback,
+            } => {
                 let db_path = self.engine.paths.state_db_file();
-                match StateStore::open_existing(&db_path)
-                    .and_then(|s| s.upgrade_schema_v1_to_v2(&db_path, &backup_path))
-                {
+                let res = if rollback {
+                    StateStore::restore_schema_from_backup(&db_path, &backup_path)
+                } else {
+                    StateStore::open_existing(&db_path)
+                        .and_then(|s| s.upgrade_schema_v1_to_v2(&db_path, &backup_path))
+                };
+                match res {
                     Ok(meta) => self.render_response(ApiResponse::success(req_id, meta), |m| {
                         format!(
-                            "upgraded state_schema={} host={} generation={}",
+                            "migrated(rollback={rollback}) state_schema={} host={} generation={}",
                             m.state_schema, m.host_id, m.generation
                         )
                     }),
@@ -733,6 +762,74 @@ impl<B: HostBackend> ManagementService<B> {
                     ),
                 }
             }
+            ManagementCommand::FleetStatus {
+                inventory_path,
+                targets,
+                timeout_ms,
+            } => match fleet_status(
+                &inventory_path,
+                &targets,
+                Some(&self.principal),
+                timeout_ms,
+                &self.engine.redactor,
+            ) {
+                Ok(rep) => self.render_response(ApiResponse::success(req_id, rep), |r| {
+                    format!("fleet_status targets={}", r.targets.len())
+                }),
+                Err(e) => self
+                    .render_response::<FleetStatusReport>(ApiResponse::failure(req_id, e), |_| {
+                        String::new()
+                    }),
+            },
+            ManagementCommand::FleetRolloutBundle {
+                inventory_path,
+                targets,
+                batch_id,
+                remote_bundle_path,
+                instance_id,
+                timeout_ms,
+            } => match fleet_rollout_bundle(
+                &inventory_path,
+                &targets,
+                &batch_id,
+                &remote_bundle_path,
+                instance_id.as_deref(),
+                Some(&self.principal),
+                timeout_ms,
+                &self.engine.redactor,
+            ) {
+                Ok(rep) => self.render_response(ApiResponse::success(req_id, rep), |r| {
+                    format!(
+                        "fleet_rollout batch={} all_succeeded={} halted_at={:?}",
+                        r.batch_id, r.all_succeeded, r.halted_at_target
+                    )
+                }),
+                Err(e) => self.render_response::<FleetBatchRolloutReport>(
+                    ApiResponse::failure(req_id, e),
+                    |_| String::new(),
+                ),
+            },
+            ManagementCommand::FleetQueryOperation {
+                inventory_path,
+                target_id,
+                idempotency_key,
+                timeout_ms,
+            } => match fleet_query_operation(
+                &inventory_path,
+                &target_id,
+                &idempotency_key,
+                Some(&self.principal),
+                timeout_ms,
+                &self.engine.redactor,
+            ) {
+                Ok(rep) => self.render_response(ApiResponse::success(req_id, rep), |r| {
+                    format!("fleet_query key={} found={}", r.idempotency_key, r.found)
+                }),
+                Err(e) => self
+                    .render_response::<RpcOperationLookup>(ApiResponse::failure(req_id, e), |_| {
+                        String::new()
+                    }),
+            },
             ManagementCommand::HostRebuildLock => match self.make_req((), true) {
                 Ok(req) => {
                     let resp = self.engine.rebuild_derived_lock(&req);
