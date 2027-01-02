@@ -125,7 +125,7 @@ enum Commands {
         #[arg(
             long,
             value_delimiter = ',',
-            default_value = "inspect,plan_adopt,apply_adopt,apply_install,detach"
+            default_value = "inspect,plan-adopt,apply-adopt,apply-install,detach"
         )]
         allowed_capabilities: Vec<CapabilityArg>,
         #[arg(long)]
@@ -328,16 +328,25 @@ enum HostSub {
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CapabilityArg {
     Inspect,
+    #[value(alias = "plan_adopt")]
     PlanAdopt,
+    #[value(alias = "plan_mutate")]
     PlanMutate,
+    #[value(alias = "apply_adopt")]
     ApplyAdopt,
+    #[value(alias = "apply_upgrade")]
     ApplyUpgrade,
+    #[value(alias = "apply_install")]
     ApplyInstall,
+    #[value(alias = "apply_restore")]
     ApplyRestore,
+    #[value(alias = "manage_lifecycle")]
     ManageLifecycle,
     Detach,
     Uninstall,
+    #[value(alias = "purge_data")]
     PurgeData,
+    #[value(alias = "fleet_dispatch")]
     FleetDispatch,
 }
 
