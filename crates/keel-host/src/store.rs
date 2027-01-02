@@ -35,6 +35,8 @@ pub struct DerivedHostLock {
     pub exported_at_utc: DateTime<Utc>,
     pub claimed_instances: Vec<String>,
     pub claim_count: usize,
+    #[serde(default)]
+    pub instances: Vec<Instance>,
 }
 
 pub struct StateStore {
@@ -175,15 +177,49 @@ impl StateStore {
 
     pub fn upgrade_schema_v1_to_v2(
         &self,
-        db_path: &Path,
+        _db_path: &Path,
         backup_path: &Path,
     ) -> Result<HostMetaRecord, String> {
-        fs::copy(db_path, backup_path).map_err(|e| {
+        if let Some(parent) = backup_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "failed creating backup directory `{}`: {e}",
+                    parent.display()
+                )
+            })?;
+        }
+        // Use SQLite MVCC `VACUUM INTO` rather than raw `fs::copy(db_path)` so committed WAL frames
+        // (e.g. generation 2 while a concurrent reader holds an active WAL read mark) are never lost (`F8` / `K41`).
+        let tmp_backup = backup_path.with_extension("vacuum.tmp");
+        let _ = fs::remove_file(&tmp_backup);
+        let tmp_str = tmp_backup.to_string_lossy().to_string();
+        self.conn
+            .execute("VACUUM INTO ?1", params![tmp_str])
+            .map_err(|e| {
+                let _ = fs::remove_file(&tmp_backup);
+                format!(
+                    "failed creating consistent SQLite backup `{}` via VACUUM INTO: {e}",
+                    backup_path.display()
+                )
+            })?;
+        fs::rename(&tmp_backup, backup_path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_backup);
             format!(
-                "failed backing up state.db to `{}`: {e}",
+                "failed finalizing SQLite backup `{}`: {e}",
                 backup_path.display()
             )
         })?;
+
+        // Verify the generated backup opens cleanly and preserves exact generation before migrating schema.
+        let expected_meta = self.read_host_meta()?;
+        let verified_bkp = Self::validate_backup_ledger(backup_path, Some(&expected_meta), true)?;
+        if verified_bkp.generation != expected_meta.generation {
+            return Err(format!(
+                "backup generation mismatch after VACUUM INTO: expected {}, got {}",
+                expected_meta.generation, verified_bkp.generation
+            ));
+        }
+
         self.conn
             .execute_batch(
                 "CREATE TABLE IF NOT EXISTS fleet_audit_log (
@@ -198,9 +234,11 @@ impl StateStore {
         self.read_host_meta()
     }
 
-    pub fn restore_schema_from_backup(
-        db_path: &Path,
+    /// Strictly validates a candidate backup SQLite ledger read-only BEFORE touching any live `state.db`, `-wal`, or `-shm` (`R3A.1` / `F8` / `K41`).
+    pub fn validate_backup_ledger(
         backup_path: &Path,
+        live_meta: Option<&HostMetaRecord>,
+        allow_same_generation: bool,
     ) -> Result<HostMetaRecord, String> {
         if !backup_path.is_file() {
             return Err(format!(
@@ -208,15 +246,123 @@ impl StateStore {
                 backup_path.display()
             ));
         }
+        let header = fs::read(backup_path)
+            .map_err(|e| format!("failed reading backup `{}`: {e}", backup_path.display()))?;
+        if header.len() < 100 || &header[..16] != b"SQLite format 3\0" {
+            return Err(format!(
+                "invalid or corrupt SQLite header in backup `{}`; refusing to touch live state.db",
+                backup_path.display()
+            ));
+        }
+
+        let bkp_conn = Connection::open_with_flags(
+            backup_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| format!("failed opening backup read-only: {e}"))?;
+
+        let integrity: String = bkp_conn
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .map_err(|e| format!("backup integrity_check failed: {e}"))?;
+        if !integrity.trim().eq_ignore_ascii_case("ok") {
+            return Err(format!(
+                "backup failed PRAGMA integrity_check (`{integrity}`); refusing rollback"
+            ));
+        }
+
+        let bkp_store = Self { conn: bkp_conn };
+        let bkp_meta = bkp_store
+            .read_host_meta()
+            .map_err(|e| format!("backup missing valid host_meta: {e}"))?;
+        if bkp_meta.state_schema != STATE_SCHEMA_V1 && bkp_meta.state_schema != STATE_SCHEMA_V2 {
+            return Err(format!(
+                "incompatible backup state_schema={}",
+                bkp_meta.state_schema
+            ));
+        }
+
+        // Validate deserialization of all core tables in backup before touching live files!
+        let _ = bkp_store.list_instances()?;
+        let _ = bkp_store.list_claims()?;
+        let _ = bkp_store.list_operations()?;
+        let _ = bkp_store.list_receipts()?;
+
+        if let Some(live) = live_meta {
+            if bkp_meta.host_id != live.host_id {
+                return Err(format!(
+                    "backup host_id `{}` does not match live host_id `{}`; refusing cross-host overwrite",
+                    bkp_meta.host_id, live.host_id
+                ));
+            }
+            if bkp_meta.trust_epoch < live.trust_epoch {
+                return Err(format!(
+                    "backup trust_epoch {} is older than live trust_epoch {}; refusing epoch regression",
+                    bkp_meta.trust_epoch, live.trust_epoch
+                ));
+            }
+            if !allow_same_generation && bkp_meta.generation > live.generation {
+                return Err(format!(
+                    "backup generation {} exceeds live generation {}",
+                    bkp_meta.generation, live.generation
+                ));
+            }
+        }
+        Ok(bkp_meta)
+    }
+
+    pub fn restore_schema_from_backup(
+        db_path: &Path,
+        backup_path: &Path,
+    ) -> Result<HostMetaRecord, String> {
+        let live_meta = if db_path.is_file() {
+            let live_store = Self::open_existing(db_path)?;
+            Some(live_store.read_host_meta()?)
+        } else {
+            None
+        };
+
+        // 1. Validate backup completely BEFORE touching live `state.db`, `-wal`, or `-shm`!
+        let _validated_meta = Self::validate_backup_ledger(backup_path, live_meta.as_ref(), true)?;
+
+        // 2. Stage clean journal-free copy of backup via `VACUUM INTO` temp sibling first.
+        let tmp = db_path.with_extension("rollback.tmp");
+        let _ = fs::remove_file(&tmp);
+        {
+            let bkp_conn = Connection::open_with_flags(
+                backup_path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .map_err(|e| format!("failed reopening validated backup: {e}"))?;
+            bkp_conn
+                .execute("VACUUM INTO ?1", params![tmp.to_string_lossy().to_string()])
+                .map_err(|e| {
+                    let _ = fs::remove_file(&tmp);
+                    format!("failed staging validated rollback copy: {e}")
+                })?;
+        }
+
+        // 3. Preserve pre-rollback live DB snapshot (including any WAL commits) for forensic audit (`R3A.1`).
+        if db_path.is_file() {
+            let archive_path = db_path.with_extension("pre-rollback.bak");
+            let _ = fs::remove_file(&archive_path);
+            if let Ok(live_store) = Self::open_existing(db_path) {
+                let _ = live_store.conn.execute(
+                    "VACUUM INTO ?1",
+                    params![archive_path.to_string_lossy().to_string()],
+                );
+            } else {
+                let _ = fs::copy(db_path, &archive_path);
+            }
+        }
+
+        // 4. Atomically switch staged database into place and remove stale WAL/SHM sidecars.
         let wal = Path::new(&format!("{}-wal", db_path.display())).to_path_buf();
         let shm = Path::new(&format!("{}-shm", db_path.display())).to_path_buf();
-        let _ = fs::remove_file(&wal);
-        let _ = fs::remove_file(&shm);
-        let tmp = db_path.with_extension("rollback.tmp");
-        fs::copy(backup_path, &tmp)
-            .map_err(|e| format!("failed staging state.db rollback copy: {e}"))?;
         fs::rename(&tmp, db_path)
             .map_err(|e| format!("failed atomically restoring state.db from backup: {e}"))?;
+        let _ = fs::remove_file(&wal);
+        let _ = fs::remove_file(&shm);
+
         let reopened = Self::open_existing(db_path)?;
         reopened.read_host_meta()
     }
@@ -403,11 +549,18 @@ impl StateStore {
             .unchecked_transaction()
             .map_err(|e| format!("failed starting transaction: {e}"))?;
 
-        tx.execute(
-            "UPDATE host_meta SET generation = ?1 WHERE singleton = 1",
-            params![new_generation as i64],
-        )
-        .map_err(|e| format!("failed advancing generation: {e}"))?;
+        let expected_gen = operation.before_generation;
+        let updated_rows = tx
+            .execute(
+                "UPDATE host_meta SET generation = ?1 WHERE singleton = 1 AND generation = ?2",
+                params![new_generation as i64, expected_gen as i64],
+            )
+            .map_err(|e| format!("failed advancing generation: {e}"))?;
+        if updated_rows != 1 {
+            return Err(format!(
+                "conditional generation advance rejected: expected generation {expected_gen} before advancing to {new_generation}"
+            ));
+        }
 
         for inst in instances {
             let json = serde_json::to_string(inst).map_err(|e| e.to_string())?;
@@ -479,13 +632,54 @@ impl StateStore {
             params![instance_id],
         )
         .map_err(|e| format!("delete claims failed: {e}"))?;
-        tx.execute(
-            "UPDATE host_meta SET generation = ?1 WHERE singleton = 1",
-            params![new_generation as i64],
-        )
-        .map_err(|e| format!("update generation failed: {e}"))?;
+        let expected_gen = new_generation.saturating_sub(1);
+        let updated_rows = tx
+            .execute(
+                "UPDATE host_meta SET generation = ?1 WHERE singleton = 1 AND generation = ?2",
+                params![new_generation as i64, expected_gen as i64],
+            )
+            .map_err(|e| format!("update generation failed: {e}"))?;
+        if updated_rows != 1 {
+            return Err(format!(
+                "conditional generation advance failed on detach (expected {expected_gen})"
+            ));
+        }
         tx.commit().map_err(|e| format!("tx commit failed: {e}"))?;
         Ok(())
+    }
+
+    pub fn get_instance(&self, instance_id: &str) -> Result<Option<Instance>, String> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT instance_json FROM instances WHERE instance_id = ?1",
+                params![instance_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        match raw {
+            Some(s) => serde_json::from_str(&s)
+                .map(Some)
+                .map_err(|e| e.to_string()),
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_instances(&self) -> Result<Vec<Instance>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT instance_json FROM instances ORDER BY instance_id ASC")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            let s = r.map_err(|e| e.to_string())?;
+            out.push(serde_json::from_str(&s).map_err(|e| e.to_string())?);
+        }
+        Ok(out)
     }
 
     pub fn list_instance_ids(&self) -> Result<Vec<String>, String> {
@@ -559,6 +753,7 @@ impl StateStore {
         let meta = self.read_host_meta()?;
         let claimed_instances = self.list_instance_ids()?;
         let claims = self.list_claims()?;
+        let instances = self.list_instances()?;
         let derived = DerivedHostLock {
             schema_version: "keel.host-lock.v1".to_string(),
             host_id: meta.host_id,
@@ -567,6 +762,7 @@ impl StateStore {
             exported_at_utc: Utc::now(),
             claimed_instances,
             claim_count: claims.len(),
+            instances,
         };
         let bytes = serde_json::to_vec_pretty(&derived).map_err(|e| e.to_string())?;
         let tmp = lock_file.with_extension("lock.tmp");

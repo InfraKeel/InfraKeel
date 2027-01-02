@@ -11,8 +11,7 @@ use flate2::write::GzEncoder;
 use keel_api::{ApiError, ErrorCode, RetrySemantics, SecretRedactor};
 use keel_core::{
     Claim, ClaimAuthority, ClaimOrigin, DestroyAuthority, DriverKind, ExecutionScope, Instance,
-    Operation, OperationStatus, Receipt, RecipeManifest, UpgradeAuthority, lint_recipe_dir,
-    load_catalog,
+    Operation, OperationStatus, Receipt, RecipeManifest, lint_recipe_dir, load_catalog,
     recipe::{parse_recipe_file, render_template_with_inputs},
 };
 use rusqlite::{Connection, OpenFlags};
@@ -465,10 +464,14 @@ pub struct FreshInstallReport {
     pub written_files: Vec<String>,
     pub file_digests: BTreeMap<String, String>,
     pub generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_id: Option<String>,
 }
 
 /// Installs an application on a blank/fresh host from a local recipe directory (or verified bundle staging dir) (`K30`, `K31`).
-/// - Missing required host dependency OR missing required restore data -> **zero host effect** (`PreflightDependencyMissing`)!
+/// - Missing required host dependency, missing required app binary/image, OR missing verified restore proof -> **zero host effect** (`PreflightDependencyMissing`)!
 /// - Re-running on an already-installed identical recipe/inputs -> **idempotent no-op** (`already_installed = true`)!
 pub fn fresh_install_from_recipe_dir<B: HostBackend>(
     paths: &HostPaths,
@@ -477,6 +480,33 @@ pub fn fresh_install_from_recipe_dir<B: HostBackend>(
     instance_id: Option<&str>,
     input_overrides: &BTreeMap<String, String>,
     data_verified_ready: bool,
+    redactor: &SecretRedactor,
+) -> Result<FreshInstallReport, ApiError> {
+    fresh_install_from_recipe_dir_with_context(
+        paths,
+        backend,
+        recipe_dir,
+        instance_id,
+        input_overrides,
+        data_verified_ready,
+        None,
+        None,
+        None,
+        redactor,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn fresh_install_from_recipe_dir_with_context<B: HostBackend>(
+    paths: &HostPaths,
+    backend: &B,
+    recipe_dir: &Path,
+    instance_id: Option<&str>,
+    input_overrides: &BTreeMap<String, String>,
+    data_verified_ready: bool,
+    explicit_idempotency_key: Option<&str>,
+    explicit_principal: Option<&str>,
+    explicit_plan_tag: Option<&str>,
     redactor: &SecretRedactor,
 ) -> Result<FreshInstallReport, ApiError> {
     let lint = lint_recipe_dir(recipe_dir).map_err(|e| ApiError::from_core(&e, redactor))?;
@@ -492,6 +522,34 @@ pub fn fresh_install_from_recipe_dir<B: HostBackend>(
     let manifest: RecipeManifest = parse_recipe_file(&recipe_dir.join("recipe.toml"))
         .map_err(|e| ApiError::from_core(&e, redactor))?;
     let inst_id = instance_id.unwrap_or(&manifest.id).to_string();
+
+    // Build typed overrides for `resolve_instance_binding` matching declared slot types
+    let mut typed_overrides = BTreeMap::new();
+    for (k, v) in input_overrides {
+        let tv = match manifest.inputs.get(k).map(|s| s.r#type) {
+            Some(keel_core::InputType::Int) | Some(keel_core::InputType::Port) => v
+                .parse::<i64>()
+                .map(keel_core::TypedValue::Int)
+                .unwrap_or_else(|_| keel_core::TypedValue::String(v.clone())),
+            Some(keel_core::InputType::Bool) => v
+                .parse::<bool>()
+                .map(keel_core::TypedValue::Bool)
+                .unwrap_or_else(|_| keel_core::TypedValue::String(v.clone())),
+            _ => keel_core::TypedValue::String(v.clone()),
+        };
+        typed_overrides.insert(k.clone(), tv);
+    }
+    let binding = keel_core::resolve_instance_binding(
+        recipe_dir,
+        &manifest,
+        &inst_id,
+        ClaimOrigin::ManagedCreated,
+        None,
+        None,
+        input_overrides.get("service_user").map(String::as_str),
+        &typed_overrides,
+    )
+    .map_err(|e| ApiError::from_core(&e, redactor))?;
 
     // 1. Preflight host runtime dependency check BEFORE writing any file (`K30` / `B03`)!
     let opt_bins = backend.probe_optional_binaries();
@@ -512,22 +570,31 @@ pub fn fresh_install_from_recipe_dir<B: HostBackend>(
         ));
     }
 
-    // 2. Preflight data readiness check (`K33`): if recipe declares `restore_required = true` persistent resources,
-    //    block fresh startup against an empty database unless `data_verified_ready == true` or paths are already populated!
+    // 2. Preflight data readiness proof check (`K33` / `F6` / `R3A.2`):
+    //    An unrelated dummy file in the directory MUST NOT bypass the empty-database guard!
     for pr in &manifest.persistent_resources {
         if pr.restore_required && !data_verified_ready {
-            let full_pr = paths.root.join(pr.path.trim_start_matches('/'));
-            let has_data = full_pr.is_dir()
-                && fs::read_dir(&full_pr)
-                    .map(|mut it| it.next().is_some())
-                    .unwrap_or(false);
-            if !has_data {
+            let rendered_pr_path = binding
+                .rendered_persistent_paths
+                .iter()
+                .find(|p| p.contains(&pr.id) || **p == pr.path)
+                .cloned()
+                .unwrap_or_else(|| pr.path.clone());
+            let full_pr = paths.root.join(rendered_pr_path.trim_start_matches('/'));
+            let group_name = pr.consistency_group.as_deref().unwrap_or(&pr.id);
+            let proof_file = paths
+                .var_lib_keel_dir()
+                .join("restore-proofs")
+                .join(format!("{group_name}.json"));
+            let has_verified_proof =
+                proof_file.is_file() || has_verified_sqlite_or_marker(&full_pr);
+            if !has_verified_proof {
                 return Err(ApiError::unaccepted(
                     ErrorCode::PreflightDependencyMissing,
                     RetrySemantics::DoNotRetryFixInput,
                     format!(
-                        "data readiness guard blocked empty-database startup: persistent resource `{}` (`{}`) requires verified restore first",
-                        pr.id, pr.path
+                        "data readiness guard blocked empty-database startup: persistent resource `{}` (`{}`) lacks verified restore proof for consistency group `{group_name}`",
+                        pr.id, rendered_pr_path
                     ),
                     redactor,
                 ));
@@ -537,19 +604,8 @@ pub fn fresh_install_from_recipe_dir<B: HostBackend>(
 
     // 3. Render all files in memory BEFORE acquiring write lock or touching target filesystem
     let mut merged_inputs = BTreeMap::new();
-    for (k, slot) in &manifest.inputs {
-        if let Some(ov) = input_overrides.get(k) {
-            merged_inputs.insert(k.clone(), ov.clone());
-        } else if let Some(def) = &slot.default {
-            merged_inputs.insert(k.clone(), def.as_display_string());
-        } else if slot.required {
-            return Err(ApiError::unaccepted(
-                ErrorCode::InvalidInput,
-                RetrySemantics::DoNotRetryFixInput,
-                format!("missing required recipe input `{k}`"),
-                redactor,
-            ));
-        }
+    for (k, v) in &binding.params {
+        merged_inputs.insert(k.clone(), v.as_display_string());
     }
 
     let mut rendered_targets: Vec<(String, PathBuf, Vec<u8>, String)> = Vec::new();
@@ -570,6 +626,75 @@ pub fn fresh_install_from_recipe_dir<B: HostBackend>(
         let digest = sha256_hex(&bytes);
         let disk_dest = paths.root.join(target_rel_str.trim_start_matches('/'));
         rendered_targets.push((target_rel_str, disk_dest, bytes, digest));
+    }
+
+    // 3b. Preflight required application binary / OCI image check (`K30` / `K31` / `B03` / `F5`)
+    //     When OS driver (`systemctl`/`docker`) exists, verify required application artifacts also exist BEFORE writing any files!
+    let live_host = crate::backend::is_live_host_root(paths)
+        || std::env::var("KEEL_CHECK_APP_ARTIFACTS").ok().as_deref() == Some("1");
+    if live_host {
+        for (logical_target, _, bytes, _) in &rendered_targets {
+            if logical_target.ends_with(".service") {
+                let text = String::from_utf8_lossy(bytes);
+                for line in text.lines() {
+                    if let Some(exec_raw) = line.trim().strip_prefix("ExecStart=") {
+                        let exe = exec_raw
+                            .trim()
+                            .trim_start_matches('-')
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or("");
+                        if !exe.is_empty() {
+                            let host_exe = paths.root.join(exe.trim_start_matches('/'));
+                            let bundled_exe = recipe_dir
+                                .join("artifacts")
+                                .join(Path::new(exe).file_name().unwrap_or_default());
+                            if !host_exe.is_file() && !bundled_exe.is_file() {
+                                return Err(ApiError::unaccepted(
+                                    ErrorCode::PreflightDependencyMissing,
+                                    RetrySemantics::DoNotRetryFixInput,
+                                    format!(
+                                        "preflight stopped with zero host effect: required application executable `{exe}` is missing"
+                                    ),
+                                    redactor,
+                                ));
+                            }
+                        }
+                    }
+                }
+            } else if (logical_target.ends_with("compose.yaml")
+                || logical_target.ends_with("compose.yml")
+                || logical_target.ends_with("docker-compose.yml"))
+                && crate::backend::is_live_host_root(paths)
+            {
+                let text = String::from_utf8_lossy(bytes);
+                for line in text.lines() {
+                    if let Some(img_raw) = line.trim().strip_prefix("image:") {
+                        let img = img_raw.trim().trim_matches('"').trim_matches('\'');
+                        if !img.is_empty() {
+                            let spec = crate::drivers::BoundedCommandSpec::new(
+                                "/usr/bin/docker",
+                                vec!["image".to_string(), "inspect".to_string(), img.to_string()],
+                                "/",
+                            );
+                            match crate::drivers::run_bounded_command(&spec, redactor) {
+                                Ok(out) if out.exit_code == Some(0) => {}
+                                _ => {
+                                    return Err(ApiError::unaccepted(
+                                        ErrorCode::PreflightDependencyMissing,
+                                        RetrySemantics::DoNotRetryFixInput,
+                                        format!(
+                                            "preflight stopped with zero host effect: required container image `{img}` is not present locally"
+                                        ),
+                                        redactor,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     let _lock = HostWriteLock::acquire(&paths.writer_lock_file()).map_err(|msg| {
@@ -600,8 +725,31 @@ pub fn fresh_install_from_recipe_dir<B: HostBackend>(
         )
     })?;
 
-    // 4. Idempotent re-run check (`K30`): if instance is already claimed and all target files match exact digests, do NOT re-initialize!
+    // Global freeze & external writer guard (`R0.2` / `R2.1` / `F4` / `K23`)!
+    if let Some(reason) = &meta.frozen_reason {
+        return Err(ApiError::unaccepted(
+            ErrorCode::ForwardMigrationFrozen,
+            RetrySemantics::DoNotRetryFixInput,
+            format!("host writes are frozen pending manual resolution: {reason}"),
+            redactor,
+        ));
+    }
+    let ext_writers = backend.detect_external_writers(paths);
+    if !ext_writers.is_empty() {
+        return Err(ApiError::unaccepted(
+            ErrorCode::ConflictOrDrift,
+            RetrySemantics::DoNotRetryFixInput,
+            format!(
+                "cannot install while external/legacy writers are active: {}",
+                ext_writers.join(", ")
+            ),
+            redactor,
+        ));
+    }
+
+    // 4. Idempotent re-run check (`K30`) AND cross-instance / untracked file collision guard (`F5` / `A09`)!
     let existing_ids = store.list_instance_ids().unwrap_or_default();
+    let existing_claims = store.list_claims().unwrap_or_default();
     if existing_ids.contains(&inst_id) {
         let all_files_match = rendered_targets.iter().all(|(_, dest, _, exp_sha)| {
             fs::read(dest)
@@ -621,54 +769,215 @@ pub fn fresh_install_from_recipe_dir<B: HostBackend>(
                 written_files: Vec::new(),
                 file_digests,
                 generation: meta.generation,
+                operation_id: None,
+                receipt_id: None,
             });
+        }
+        return Err(ApiError::unaccepted(
+            ErrorCode::ConflictOrDrift,
+            RetrySemantics::DoNotRetryFixInput,
+            format!(
+                "instance `{inst_id}` is already claimed with different file contents; use `keel config plan` or `keel upgrade plan`"
+            ),
+            redactor,
+        ));
+    }
+
+    for (logical_target, dest_path, _, _) in &rendered_targets {
+        // Reject collision with any claim owned by another instance (`A09` / `F5`)
+        if let Some(other_claim) = existing_claims.iter().find(|c| {
+            c.instance_id != inst_id
+                && (c.resource_id == *logical_target
+                    || c.resource_id == format!("file:{logical_target}"))
+        }) {
+            return Err(ApiError::unaccepted(
+                ErrorCode::ConflictOrDrift,
+                RetrySemantics::DoNotRetryFixInput,
+                format!(
+                    "target path `{logical_target}` is already claimed by instance `{}`",
+                    other_claim.instance_id
+                ),
+                redactor,
+            ));
+        }
+        // Reject overwriting any pre-existing untracked host file (`F5` / `K25`)!
+        if fs::symlink_metadata(dest_path).is_ok() {
+            return Err(ApiError::unaccepted(
+                ErrorCode::ConflictOrDrift,
+                RetrySemantics::DoNotRetryFixInput,
+                format!(
+                    "refusing to overwrite pre-existing untracked file `{}` during fresh install (use `keel adopt plan` to adopt existing workloads)",
+                    dest_path.display()
+                ),
+                redactor,
+            ));
         }
     }
 
-    // 5. Write files atomically and commit `ManagedCreated` claims with explicit `creation_proof`
+    // 5. Phase 1: Durably persist `OperationStatus::Accepted` BEFORE writing files or activating services (`R2.1` / `F5`)!
+    let op_id = format!("op-install-{}", Uuid::new_v4());
+    let idem_key = explicit_idempotency_key
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("idem-{op_id}"));
+    let principal = explicit_principal.unwrap_or("installer").to_string();
+    let plan_tag = explicit_plan_tag
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("fresh-install-{inst_id}"));
+
+    let mut op = Operation {
+        operation_id: op_id.clone(),
+        idempotency_key: idem_key,
+        plan_id: plan_tag.clone(),
+        host_id: meta.host_id.clone(),
+        trust_epoch: meta.trust_epoch,
+        principal,
+        accepted_at_utc: Utc::now(),
+        finished_at_utc: None,
+        status: OperationStatus::Accepted,
+        before_generation: meta.generation,
+        after_generation: meta.generation,
+        step_records: Vec::new(),
+    };
+    store.upsert_operation(&op).map_err(|msg| {
+        ApiError::unaccepted(
+            ErrorCode::InternalHostError,
+            RetrySemantics::DoNotRetryFixInput,
+            msg,
+            redactor,
+        )
+    })?;
+
+    // Stage any bundled `artifacts/*` binaries when running on live host
+    let bundled_artifacts_dir = recipe_dir.join("artifacts");
+    let mut created_disk_paths: Vec<PathBuf> = Vec::new();
+    if crate::backend::is_live_host_root(paths)
+        && bundled_artifacts_dir.is_dir()
+        && let Ok(entries) = fs::read_dir(&bundled_artifacts_dir)
+    {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                let dst = paths.root.join("usr/local/bin").join(entry.file_name());
+                if !dst.exists() {
+                    if let Some(parent) = dst.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    if fs::copy(&p, &dst).is_ok() {
+                        apply_unix_ownership_and_mode(&dst, 0, 0, 0o755);
+                        created_disk_paths.push(dst);
+                    }
+                }
+            }
+        }
+    }
+
+    // 6. Write files atomically (preserving target service_user ownership for user-scope units!)
+    let (target_uid, target_gid) = if binding.scope == ExecutionScope::User
+        && let Some(u) = &binding.service_user
+        && let Some((uid, gid)) = lookup_uid_gid_for_user(u)
+    {
+        (uid, gid)
+    } else {
+        (0, 0)
+    };
     let mut written_files = Vec::new();
     let mut file_digests = BTreeMap::new();
-    for (logical_target, dest_path, bytes, sha) in &rendered_targets {
+    let mut step_records = Vec::new();
+    for (idx, (logical_target, dest_path, bytes, sha)) in rendered_targets.iter().enumerate() {
         if let Some(parent) = dest_path.parent() {
-            fs::create_dir_all(parent).map_err(|e| {
-                ApiError::unaccepted(
+            let mut missing_ancestors = Vec::new();
+            let mut cur = Some(parent);
+            while let Some(d) = cur {
+                if d.exists() || d == paths.root {
+                    break;
+                }
+                missing_ancestors.push(d.to_path_buf());
+                cur = d.parent();
+            }
+            if let Err(e) = fs::create_dir_all(parent) {
+                rollback_created_files(&created_disk_paths);
+                op.status = OperationStatus::FailedPrecheck;
+                op.finished_at_utc = Some(Utc::now());
+                let _ = store.upsert_operation(&op);
+                return Err(ApiError::unaccepted(
                     ErrorCode::InternalHostError,
                     RetrySemantics::DoNotRetryFixInput,
                     format!("failed creating target dir `{}`: {e}", parent.display()),
                     redactor,
-                )
-            })?;
+                ));
+            }
+            if target_uid != 0 || target_gid != 0 {
+                for anc in missing_ancestors.into_iter().rev() {
+                    apply_unix_ownership_and_mode(&anc, target_uid, target_gid, 0o700);
+                }
+            }
         }
         let tmp_dest = dest_path.with_extension("keel-install.tmp");
-        fs::write(&tmp_dest, bytes).map_err(|e| {
-            ApiError::unaccepted(
-                ErrorCode::InternalHostError,
-                RetrySemantics::DoNotRetryFixInput,
-                format!("failed writing `{}`: {e}", tmp_dest.display()),
+        if let Err(e) = fs::write(&tmp_dest, bytes).and_then(|_| {
+            let mode_num = manifest
+                .files
+                .get(idx)
+                .and_then(|f| u32::from_str_radix(&f.mode, 8).ok())
+                .unwrap_or(0o644);
+            apply_unix_ownership_and_mode(&tmp_dest, target_uid, target_gid, mode_num);
+            fs::rename(&tmp_dest, dest_path)
+        }) {
+            let _ = fs::remove_file(&tmp_dest);
+            rollback_created_files(&created_disk_paths);
+            op.status = OperationStatus::Unresolved;
+            op.finished_at_utc = Some(Utc::now());
+            let _ = store.upsert_operation(&op);
+            return Err(ApiError::accepted_unknown(
+                ErrorCode::AcceptedOutcomeUnresolved,
+                op_id,
+                format!("failed writing `{}`: {e}", dest_path.display()),
                 redactor,
-            )
-        })?;
-        fs::rename(&tmp_dest, dest_path).map_err(|e| {
-            ApiError::unaccepted(
-                ErrorCode::InternalHostError,
-                RetrySemantics::DoNotRetryFixInput,
-                format!("failed renaming `{}`: {e}", dest_path.display()),
-                redactor,
-            )
-        })?;
+            ));
+        }
+        created_disk_paths.push(dest_path.clone());
         written_files.push(logical_target.clone());
         file_digests.insert(logical_target.clone(), sha.clone());
+        step_records.push(keel_core::StepExecutionRecord {
+            step_index: idx,
+            target_resource: logical_target.clone(),
+            pre_digest: None,
+            post_digest: Some(sha.clone()),
+            executed: true,
+            outcome: "written".to_string(),
+        });
     }
 
     // Create any non-restore-required persistent directories cleanly
-    for pr in &manifest.persistent_resources {
-        let full_pr = paths.root.join(pr.path.trim_start_matches('/'));
+    for rp in &binding.rendered_persistent_paths {
+        let full_pr = paths.root.join(rp.trim_start_matches('/'));
+        let existed = full_pr.exists();
         let _ = fs::create_dir_all(&full_pr);
+        if !existed && (target_uid != 0 || target_gid != 0) {
+            apply_unix_ownership_and_mode(&full_pr, target_uid, target_gid, 0o700);
+        }
+    }
+
+    // 7. On live Linux host (`paths.root == "/"`), formally activate & start the workload and verify business probes (`K30` / `B04` / `F5`)!
+    if crate::backend::is_live_host_root(paths)
+        && let Err(act_err) = activate_and_verify_installed_instance(paths, &binding, redactor)
+    {
+        deactivate_and_cleanup_failed_install(paths, &binding, &created_disk_paths, redactor);
+        op.status = OperationStatus::Compensated;
+        op.finished_at_utc = Some(Utc::now());
+        let _ = store.upsert_operation(&op);
+        return Err(ApiError::unaccepted(
+            ErrorCode::VerificationFailedCompensated,
+            RetrySemantics::DoNotRetryFixInput,
+            format!(
+                "fresh install activation/probe failed for `{inst_id}` and was compensated cleanly: {act_err}"
+            ),
+            redactor,
+        ));
     }
 
     let next_gen = meta.generation + 1;
-    let op_id = format!("op-install-{}", Uuid::new_v4());
-    let claim = Claim {
+    let mut claims = Vec::new();
+    claims.push(Claim {
         claim_id: format!("claim-{inst_id}-{next_gen}"),
         instance_id: inst_id.clone(),
         resource_id: format!("managed:{inst_id}"),
@@ -677,44 +986,47 @@ pub fn fresh_install_from_recipe_dir<B: HostBackend>(
         destroy_permitted: true,
         claimed_at_utc: Utc::now(),
         generation: next_gen,
-    };
+    });
+    for (fidx, (logical_target, _, _, _)) in rendered_targets.iter().enumerate() {
+        claims.push(Claim {
+            claim_id: format!("claim-{inst_id}-file-{fidx}-{next_gen}"),
+            instance_id: inst_id.clone(),
+            resource_id: format!("file:{logical_target}"),
+            origin: ClaimOrigin::ManagedCreated,
+            creation_proof: Some(op_id.clone()),
+            destroy_permitted: true,
+            claimed_at_utc: Utc::now(),
+            generation: next_gen,
+        });
+    }
+
     let instance = Instance {
         instance_id: inst_id.clone(),
         recipe_id: manifest.id.clone(),
         recipe_version: manifest.version.clone(),
-        app_version: manifest
-            .source
-            .default_version
-            .clone()
-            .unwrap_or_else(|| "1.0.0".to_string()),
+        app_version: binding.app_version.clone(),
         authority: ClaimAuthority::Managed,
         destroy_authority: DestroyAuthority::CreationVerifiedOnly,
-        upgrade_authority: UpgradeAuthority::Keel,
-        scope: ExecutionScope::System,
-        service_user: None,
-        params: BTreeMap::new(),
+        upgrade_authority: binding.upgrade_authority,
+        scope: binding.scope,
+        service_user: binding.service_user.clone(),
+        params: binding.params.clone(),
         secret_refs: BTreeMap::new(),
-        components: Vec::new(),
+        components: binding.rendered_components.clone(),
+        origin: Some(ClaimOrigin::ManagedCreated),
+        action_executors: binding.action_executors.clone(),
     };
-    let op = Operation {
-        operation_id: op_id.clone(),
-        idempotency_key: format!("idem-{op_id}"),
-        plan_id: format!("fresh-install-{inst_id}"),
-        host_id: meta.host_id.clone(),
-        trust_epoch: meta.trust_epoch,
-        principal: "installer".to_string(),
-        accepted_at_utc: Utc::now(),
-        finished_at_utc: Some(Utc::now()),
-        status: OperationStatus::Applied,
-        before_generation: meta.generation,
-        after_generation: next_gen,
-        step_records: Vec::new(),
-    };
-    let _ = store.upsert_operation(&op);
+
+    op.status = OperationStatus::Applied;
+    op.after_generation = next_gen;
+    op.finished_at_utc = Some(Utc::now());
+    op.step_records = step_records;
+
+    let rcpt_id = format!("rcpt-{}", Uuid::new_v4());
     let rcpt = Receipt {
-        receipt_id: format!("rcpt-{}", Uuid::new_v4()),
-        operation_id: op_id,
-        plan_id: format!("fresh-install-{inst_id}"),
+        receipt_id: rcpt_id.clone(),
+        operation_id: op_id.clone(),
+        plan_id: plan_tag,
         host_id: meta.host_id,
         status: OperationStatus::Applied,
         generation_advanced: true,
@@ -726,11 +1038,11 @@ pub fn fresh_install_from_recipe_dir<B: HostBackend>(
         recorded_at_utc: Utc::now(),
     };
     store
-        .commit_phase2(next_gen, &[instance], &[claim], &op, &rcpt)
+        .commit_phase2(next_gen, &[instance], &claims, &op, &rcpt)
         .map_err(|msg| {
-            ApiError::unaccepted(
-                ErrorCode::InternalHostError,
-                RetrySemantics::DoNotRetryFixInput,
+            ApiError::accepted_unknown(
+                ErrorCode::AcceptedOutcomeUnresolved,
+                op_id.clone(),
                 msg,
                 redactor,
             )
@@ -745,7 +1057,264 @@ pub fn fresh_install_from_recipe_dir<B: HostBackend>(
         written_files,
         file_digests,
         generation: next_gen,
+        operation_id: Some(op_id),
+        receipt_id: Some(rcpt_id),
     })
+}
+
+fn has_verified_sqlite_or_marker(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    if dir.join(".keel-data-verified").is_file() {
+        return true;
+    }
+    if let Ok(entries) = fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_file()
+                && let Ok(bytes) = fs::read(&p)
+                && bytes.len() >= 100
+                && &bytes[..16] == b"SQLite format 3\0"
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn rollback_created_files(paths: &[PathBuf]) {
+    for p in paths.iter().rev() {
+        let _ = fs::remove_file(p);
+    }
+}
+
+fn activate_and_verify_installed_instance(
+    paths: &HostPaths,
+    binding: &keel_core::InstanceBinding,
+    redactor: &SecretRedactor,
+) -> Result<(), String> {
+    match binding.driver {
+        DriverKind::Systemd => {
+            let is_user = binding.scope == ExecutionScope::User;
+            let reload_spec = build_systemctl_spec_for_binding(
+                binding,
+                if is_user {
+                    vec!["--user".to_string(), "daemon-reload".to_string()]
+                } else {
+                    vec!["daemon-reload".to_string()]
+                },
+            );
+            let r_out = crate::drivers::run_bounded_command(&reload_spec, redactor)?;
+            if r_out.exit_code != Some(0) {
+                return Err(format!("systemctl daemon-reload failed: {}", r_out.stderr));
+            }
+            for comp in &binding.rendered_components {
+                let unit = if comp.runtime_ref.contains('.') {
+                    comp.runtime_ref.clone()
+                } else {
+                    format!("{}.service", comp.runtime_ref)
+                };
+                let mut start_args = Vec::new();
+                if is_user {
+                    start_args.push("--user".to_string());
+                }
+                start_args.extend(["enable".to_string(), "--now".to_string(), unit.clone()]);
+                let start_spec = build_systemctl_spec_for_binding(binding, start_args);
+                let s_out = crate::drivers::run_bounded_command(&start_spec, redactor)?;
+                if s_out.exit_code != Some(0) {
+                    return Err(format!(
+                        "systemctl enable --now `{unit}` failed: {}",
+                        s_out.stderr
+                    ));
+                }
+            }
+        }
+        DriverKind::Compose => {
+            for (proj, cfiles) in &binding.rendered_compose_projects {
+                let full_cfiles: Vec<PathBuf> = cfiles
+                    .iter()
+                    .map(|cf| paths.root.join(cf.trim_start_matches('/')))
+                    .collect();
+                let work_dir = full_cfiles
+                    .first()
+                    .and_then(|p| p.parent().map(Path::to_path_buf))
+                    .unwrap_or_else(|| PathBuf::from("/"));
+                let spec = crate::drivers::ComposeProjectSpec {
+                    project_name: proj.clone(),
+                    working_dir: work_dir.clone(),
+                    compose_files: full_cfiles,
+                    profiles: Vec::new(),
+                    env_file_ref: None,
+                    component_digests: BTreeMap::new(),
+                };
+                let mut args = spec.base_compose_args();
+                args.extend(["up".to_string(), "-d".to_string()]);
+                let c_spec =
+                    crate::drivers::BoundedCommandSpec::new("/usr/bin/docker", args, work_dir);
+                let out = crate::drivers::run_bounded_command(&c_spec, redactor)?;
+                if out.exit_code != Some(0) {
+                    return Err(format!(
+                        "docker compose up -d `{proj}` failed: {}",
+                        out.stderr
+                    ));
+                }
+            }
+        }
+        DriverKind::Apt | DriverKind::Nginx => {}
+    }
+
+    // Poll health probes up to 5 seconds so freshly started daemons bind their sockets before asserting!
+    for probe in &binding.rendered_probes {
+        let mut last_detail = String::new();
+        let mut ok = false;
+        for _ in 0..10 {
+            let outcome = crate::drivers::ProbeRunner::evaluate_probe(paths, probe, true, redactor);
+            if outcome.passed {
+                ok = true;
+                break;
+            }
+            last_detail = outcome.detail;
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+        if !ok {
+            return Err(format!(
+                "post-install probe `{}` failed: {last_detail}",
+                probe.id
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn deactivate_and_cleanup_failed_install(
+    paths: &HostPaths,
+    binding: &keel_core::InstanceBinding,
+    created_files: &[PathBuf],
+    redactor: &SecretRedactor,
+) {
+    match binding.driver {
+        DriverKind::Systemd => {
+            let is_user = binding.scope == ExecutionScope::User;
+            for comp in &binding.rendered_components {
+                let unit = if comp.runtime_ref.contains('.') {
+                    comp.runtime_ref.clone()
+                } else {
+                    format!("{}.service", comp.runtime_ref)
+                };
+                let mut args = Vec::new();
+                if is_user {
+                    args.push("--user".to_string());
+                }
+                args.extend(["disable".to_string(), "--now".to_string(), unit]);
+                let spec = build_systemctl_spec_for_binding(binding, args);
+                let _ = crate::drivers::run_bounded_command(&spec, redactor);
+            }
+            rollback_created_files(created_files);
+            let mut rargs = Vec::new();
+            if is_user {
+                rargs.push("--user".to_string());
+            }
+            rargs.push("daemon-reload".to_string());
+            let rspec = build_systemctl_spec_for_binding(binding, rargs);
+            let _ = crate::drivers::run_bounded_command(&rspec, redactor);
+        }
+        DriverKind::Compose => {
+            for (proj, cfiles) in &binding.rendered_compose_projects {
+                let full_cfiles: Vec<PathBuf> = cfiles
+                    .iter()
+                    .map(|cf| paths.root.join(cf.trim_start_matches('/')))
+                    .collect();
+                let work_dir = full_cfiles
+                    .first()
+                    .and_then(|p| p.parent().map(Path::to_path_buf))
+                    .unwrap_or_else(|| PathBuf::from("/"));
+                let spec = crate::drivers::ComposeProjectSpec {
+                    project_name: proj.clone(),
+                    working_dir: work_dir.clone(),
+                    compose_files: full_cfiles,
+                    profiles: Vec::new(),
+                    env_file_ref: None,
+                    component_digests: BTreeMap::new(),
+                };
+                let mut args = spec.base_compose_args();
+                args.push("down".to_string());
+                let c_spec =
+                    crate::drivers::BoundedCommandSpec::new("/usr/bin/docker", args, work_dir);
+                let _ = crate::drivers::run_bounded_command(&c_spec, redactor);
+            }
+            rollback_created_files(created_files);
+        }
+        _ => rollback_created_files(created_files),
+    }
+}
+
+pub(crate) fn build_systemctl_spec_for_binding(
+    binding: &keel_core::InstanceBinding,
+    systemctl_args: Vec<String>,
+) -> crate::drivers::BoundedCommandSpec {
+    if binding.scope == ExecutionScope::User
+        && let Some(u) = &binding.service_user
+        && let Some((uid, _gid)) = lookup_uid_gid_for_user(u)
+    {
+        let mut extra_env = BTreeMap::new();
+        extra_env.insert("XDG_RUNTIME_DIR".to_string(), format!("/run/user/{uid}"));
+        extra_env.insert(
+            "DBUS_SESSION_BUS_ADDRESS".to_string(),
+            format!("unix:path=/run/user/{uid}/bus"),
+        );
+        if is_process_euid_root() && uid != 0 && Path::new("/usr/sbin/runuser").is_file() {
+            let mut ru_args = vec![
+                "-u".to_string(),
+                u.to_string(),
+                "--".to_string(),
+                "/usr/bin/systemctl".to_string(),
+            ];
+            ru_args.extend(systemctl_args);
+            let mut spec =
+                crate::drivers::BoundedCommandSpec::new("/usr/sbin/runuser", ru_args, "/");
+            spec.extra_env = extra_env;
+            return spec;
+        }
+        let mut spec =
+            crate::drivers::BoundedCommandSpec::new("/usr/bin/systemctl", systemctl_args, "/");
+        spec.extra_env = extra_env;
+        return spec;
+    }
+    crate::drivers::BoundedCommandSpec::new("/usr/bin/systemctl", systemctl_args, "/")
+}
+
+pub(crate) fn is_process_euid_root() -> bool {
+    #[cfg(unix)]
+    {
+        // Safe libc geteuid check via /proc/self/status fallback-free syscall
+        fs::read_to_string("/proc/self/status").ok().and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("Uid:"))
+                .and_then(|l| l.split_whitespace().nth(2))
+                .and_then(|euid| euid.parse::<u32>().ok())
+        }) == Some(0)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+pub(crate) fn lookup_uid_gid_for_user(username: &str) -> Option<(u32, u32)> {
+    let raw = fs::read_to_string("/etc/passwd").ok()?;
+    for ln in raw.lines() {
+        let mut parts = ln.split(':');
+        let name = parts.next()?;
+        let _pw = parts.next()?;
+        let uid_s = parts.next()?;
+        let gid_s = parts.next()?;
+        if name == username {
+            return Some((uid_s.parse().ok()?, gid_s.parse().ok()?));
+        }
+    }
+    None
 }
 
 // ============================================================================
@@ -1108,40 +1677,259 @@ pub fn restore_stateful_snapshot(
         ));
     }
 
-    // 1. Pre-verify ALL payload files in snapshot BEFORE touching target disk!
-    let mut payloads: Vec<(&BackupEntrySpec, Vec<u8>)> = Vec::with_capacity(manifest.entries.len());
-    for entry in &manifest.entries {
-        validate_safe_rel_path(&entry.rel_path, redactor)?;
-        let src = snapshot_dir.join(&entry.rel_path);
-        let bytes = fs::read(&src).map_err(|e| {
+    let _lock = HostWriteLock::acquire(&paths.writer_lock_file()).map_err(|msg| {
+        ApiError::unaccepted(
+            ErrorCode::HostLockBusy,
+            RetrySemantics::SafeReadRetry,
+            msg,
+            redactor,
+        )
+    })?;
+
+    let store =
+        StateStore::open_or_init(&paths.state_db_file(), "local-host", 1).map_err(|msg| {
             ApiError::unaccepted(
-                ErrorCode::PreflightDependencyMissing,
+                ErrorCode::InternalHostError,
                 RetrySemantics::DoNotRetryFixInput,
-                format!("snapshot missing payload `{}`: {e}", entry.rel_path),
+                msg,
                 redactor,
             )
         })?;
-        let actual_sha = sha256_hex(&bytes);
-        if actual_sha != entry.sha256 {
-            return Err(ApiError::unaccepted(
-                ErrorCode::InvalidInput,
-                RetrySemantics::DoNotRetryFixInput,
-                format!(
-                    "snapshot payload `{}` SHA-256 mismatch: expected {}, got {actual_sha}",
-                    entry.rel_path, entry.sha256
-                ),
-                redactor,
-            ));
-        }
-        payloads.push((entry, bytes));
+    let meta = store.read_host_meta().map_err(|msg| {
+        ApiError::unaccepted(
+            ErrorCode::InternalHostError,
+            RetrySemantics::DoNotRetryFixInput,
+            msg,
+            redactor,
+        )
+    })?;
+
+    let authorized_frozen_recovery = std::env::var("KEEL_AUTHORIZED_FROZEN_RECOVERY")
+        .ok()
+        .as_deref()
+        == Some("1");
+    if let Some(reason) = &meta.frozen_reason
+        && !authorized_frozen_recovery
+    {
+        return Err(ApiError::unaccepted(
+            ErrorCode::ForwardMigrationFrozen,
+            RetrySemantics::DoNotRetryFixInput,
+            format!(
+                "host writes are frozen (`{reason}`); pass explicit operator frozen-recovery authorization to restore"
+            ),
+            redactor,
+        ));
     }
 
-    // 2. Save rollback copy of any existing files (`K34` rollback copy rehearsal)
+    // 1. Pre-verify ALL payload files in snapshot AND validate SQLite row counts/login digests
+    //    inside an isolated STAGING directory BEFORE touching ANY live target path (`R3A.2` / `F6` / `K33` / `K34`)!
+    let staging_dir = paths
+        .var_lib_keel_dir()
+        .join("restore-staging")
+        .join(format!("{}-{}", manifest.snapshot_id, Uuid::new_v4()));
+    fs::create_dir_all(&staging_dir).map_err(|e| {
+        ApiError::unaccepted(
+            ErrorCode::InternalHostError,
+            RetrySemantics::DoNotRetryFixInput,
+            e.to_string(),
+            redactor,
+        )
+    })?;
+
+    let mut staged_items: Vec<(&BackupEntrySpec, PathBuf)> =
+        Vec::with_capacity(manifest.entries.len());
+    let mut verified_sqlite_rows = BTreeMap::new();
+    let mut verified_login_records = 0usize;
+
+    let staging_validation: Result<(), ApiError> = (|| {
+        for (idx, entry) in manifest.entries.iter().enumerate() {
+            validate_safe_rel_path(&entry.rel_path, redactor)?;
+            let src = snapshot_dir.join(&entry.rel_path);
+            let bytes = fs::read(&src).map_err(|e| {
+                ApiError::unaccepted(
+                    ErrorCode::PreflightDependencyMissing,
+                    RetrySemantics::DoNotRetryFixInput,
+                    format!("snapshot missing payload `{}`: {e}", entry.rel_path),
+                    redactor,
+                )
+            })?;
+            let actual_sha = sha256_hex(&bytes);
+            if actual_sha != entry.sha256 {
+                return Err(ApiError::unaccepted(
+                    ErrorCode::InvalidInput,
+                    RetrySemantics::DoNotRetryFixInput,
+                    format!(
+                        "snapshot payload `{}` SHA-256 mismatch: expected {}, got {actual_sha}",
+                        entry.rel_path, entry.sha256
+                    ),
+                    redactor,
+                ));
+            }
+
+            let staged_file = staging_dir.join(format!("staged-{idx}.payload"));
+            fs::write(&staged_file, &bytes).map_err(|e| {
+                ApiError::unaccepted(
+                    ErrorCode::InternalHostError,
+                    RetrySemantics::DoNotRetryFixInput,
+                    e.to_string(),
+                    redactor,
+                )
+            })?;
+            apply_unix_ownership_and_mode(&staged_file, entry.uid, entry.gid, entry.mode);
+
+            // Validate SQLite integrity, table row counts, AND login credential digest on `staged_file`
+            // BEFORE any live file on disk is overwritten (`F6`)!
+            if !entry.sqlite_table_row_counts.is_empty()
+                || entry.expected_login_record_sha256.is_some()
+            {
+                let conn = Connection::open_with_flags(
+                    &staged_file,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )
+                .map_err(|e| {
+                    ApiError::unaccepted(
+                        ErrorCode::InvalidInput,
+                        RetrySemantics::DoNotRetryFixInput,
+                        format!("failed opening staged SQLite DB `{}`: {e}", entry.rel_path),
+                        redactor,
+                    )
+                })?;
+
+                let ic: String = conn
+                    .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+                    .map_err(|e| {
+                        ApiError::unaccepted(
+                            ErrorCode::InvalidInput,
+                            RetrySemantics::DoNotRetryFixInput,
+                            format!("staged SQLite integrity_check failed: {e}"),
+                            redactor,
+                        )
+                    })?;
+                if !ic.trim().eq_ignore_ascii_case("ok") {
+                    return Err(ApiError::unaccepted(
+                        ErrorCode::InvalidInput,
+                        RetrySemantics::DoNotRetryFixInput,
+                        format!("staged SQLite DB `{}` corrupt: {ic}", entry.rel_path),
+                        redactor,
+                    ));
+                }
+
+                for (table, expected_rows) in &entry.sqlite_table_row_counts {
+                    if !table.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                        return Err(ApiError::unaccepted(
+                            ErrorCode::InvalidInput,
+                            RetrySemantics::DoNotRetryFixInput,
+                            format!("invalid SQLite table identifier `{table}`"),
+                            redactor,
+                        ));
+                    }
+                    let actual_rows: i64 = conn
+                        .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                        .map_err(|e| {
+                            ApiError::unaccepted(
+                                ErrorCode::InvalidInput,
+                                RetrySemantics::DoNotRetryFixInput,
+                                format!("failed counting table `{table}` in staged DB: {e}"),
+                                redactor,
+                            )
+                        })?;
+                    if actual_rows as u64 != *expected_rows {
+                        return Err(ApiError::unaccepted(
+                            ErrorCode::InvalidInput,
+                            RetrySemantics::DoNotRetryFixInput,
+                            format!(
+                                "staged SQLite row count mismatch in `{table}`: expected {expected_rows}, got {actual_rows} (live target untouched)"
+                            ),
+                            redactor,
+                        ));
+                    }
+                    verified_sqlite_rows
+                        .insert(format!("{}:{table}", entry.rel_path), actual_rows as u64);
+                }
+
+                if let Some(exp_login_sha) = &entry.expected_login_record_sha256 {
+                    let token_hash: String = conn
+                        .query_row(
+                            "SELECT credential_hash FROM users ORDER BY id ASC LIMIT 1",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .map_err(|e| {
+                            ApiError::unaccepted(
+                                ErrorCode::InvalidInput,
+                                RetrySemantics::DoNotRetryFixInput,
+                                format!("failed verifying login table in staged DB: {e}"),
+                                redactor,
+                            )
+                        })?;
+                    if &sha256_hex(token_hash.as_bytes()) != exp_login_sha
+                        && &token_hash != exp_login_sha
+                    {
+                        return Err(ApiError::unaccepted(
+                            ErrorCode::InvalidInput,
+                            RetrySemantics::DoNotRetryFixInput,
+                            "staged user login credential digest mismatch (live target untouched)",
+                            redactor,
+                        ));
+                    }
+                    verified_login_records += 1;
+                }
+            }
+            staged_items.push((entry, staged_file));
+        }
+        Ok(())
+    })();
+
+    let op_id = format!("op-restore-{}", Uuid::new_v4());
+    let plan_tag = format!(
+        "restore:{}:{}",
+        manifest.consistency_group, manifest.snapshot_id
+    );
+
+    if let Err(validation_err) = staging_validation {
+        let _ = fs::remove_dir_all(&staging_dir);
+        let failed_op = Operation {
+            operation_id: op_id,
+            idempotency_key: format!("idem-restore-failed-{}", Uuid::new_v4()),
+            plan_id: plan_tag,
+            host_id: meta.host_id,
+            trust_epoch: meta.trust_epoch,
+            principal: "operator".to_string(),
+            accepted_at_utc: Utc::now(),
+            finished_at_utc: Some(Utc::now()),
+            status: OperationStatus::FailedPrecheck,
+            before_generation: meta.generation,
+            after_generation: meta.generation,
+            step_records: Vec::new(),
+        };
+        let _ = store.upsert_operation(&failed_op);
+        return Err(validation_err);
+    }
+
+    // 2. Persist `OperationStatus::Accepted` BEFORE mutating live target paths (`R2.1` / `F6`)!
+    let mut op = Operation {
+        operation_id: op_id.clone(),
+        idempotency_key: format!("idem-{op_id}"),
+        plan_id: plan_tag.clone(),
+        host_id: meta.host_id.clone(),
+        trust_epoch: meta.trust_epoch,
+        principal: "operator".to_string(),
+        accepted_at_utc: Utc::now(),
+        finished_at_utc: None,
+        status: OperationStatus::Accepted,
+        before_generation: meta.generation,
+        after_generation: meta.generation,
+        step_records: Vec::new(),
+    };
+    let _ = store.upsert_operation(&op);
+
+    // 3. Save rollback copy of any existing live files (`K34` rollback copy rehearsal)
     let rollback_dir = paths
         .var_lib_keel_dir()
         .join("restore-rollback")
         .join(&manifest.snapshot_id);
     fs::create_dir_all(&rollback_dir).map_err(|e| {
+        let _ = fs::remove_dir_all(&staging_dir);
         ApiError::unaccepted(
             ErrorCode::InternalHostError,
             RetrySemantics::DoNotRetryFixInput,
@@ -1150,7 +1938,7 @@ pub fn restore_stateful_snapshot(
         )
     })?;
     let mut prior_backups: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
-    for (idx, (entry, _)) in payloads.iter().enumerate() {
+    for (idx, (entry, _)) in staged_items.iter().enumerate() {
         let dest = paths.root.join(entry.target_path.trim_start_matches('/'));
         if dest.is_file() {
             let old_bytes = fs::read(&dest).ok();
@@ -1163,14 +1951,14 @@ pub fn restore_stateful_snapshot(
         }
     }
 
-    // 3. Write restored payloads atomically; if interrupted mid-restore (`K34`), roll back from `prior_backups`!
+    // 4. Switch pre-validated staged files into live destination atomically; roll back all on interruption!
     let mut restored_paths = Vec::new();
-    let mut verified_sqlite_rows = BTreeMap::new();
-    let mut verified_login_records = 0usize;
+    let mut step_records = Vec::new();
+    let env_interrupt =
+        std::env::var("KEEL_FAULT_INJECT").ok().as_deref() == Some("mid_restore_interrupt");
 
-    for (idx, (entry, bytes)) in payloads.iter().enumerate() {
-        if inject_interrupt_mid_restore && idx > 0 {
-            // Roll back already-written entries so partial state never survives!
+    for (idx, (entry, staged_file)) in staged_items.iter().enumerate() {
+        if (inject_interrupt_mid_restore || env_interrupt) && idx > 0 {
             for (dest, prior_opt) in &prior_backups {
                 match prior_opt {
                     Some(old) => {
@@ -1181,127 +1969,110 @@ pub fn restore_stateful_snapshot(
                     }
                 }
             }
+            let _ = fs::remove_dir_all(&staging_dir);
+            op.status = OperationStatus::Compensated;
+            op.finished_at_utc = Some(Utc::now());
+            let _ = store.upsert_operation(&op);
             return Err(ApiError::accepted_unknown(
                 ErrorCode::AcceptedOutcomeUnresolved,
-                format!("restore-{}", manifest.snapshot_id),
+                op_id,
                 "restore interrupted mid-flight; rolled back partial files to pre-restore state",
                 redactor,
             ));
         }
 
         let dest = &prior_backups[idx].0;
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent).map_err(|e| {
-                ApiError::unaccepted(
-                    ErrorCode::InternalHostError,
-                    RetrySemantics::DoNotRetryFixInput,
-                    e.to_string(),
-                    redactor,
-                )
-            })?;
-        }
-        let tmp_dest = dest.with_extension("restore.tmp");
-        fs::write(&tmp_dest, bytes).map_err(|e| {
-            ApiError::unaccepted(
-                ErrorCode::InternalHostError,
-                RetrySemantics::DoNotRetryFixInput,
-                e.to_string(),
-                redactor,
-            )
-        })?;
-        apply_unix_ownership_and_mode(&tmp_dest, entry.uid, entry.gid, entry.mode);
-        fs::rename(&tmp_dest, dest).map_err(|e| {
-            ApiError::unaccepted(
-                ErrorCode::InternalHostError,
-                RetrySemantics::DoNotRetryFixInput,
-                e.to_string(),
-                redactor,
-            )
-        })?;
-
-        // 4. Verify SQLite row counts & login record digest directly on restored database (`K33` / `B14`)
-        if !entry.sqlite_table_row_counts.is_empty() || entry.expected_login_record_sha256.is_some()
-        {
-            let conn = Connection::open_with_flags(
-                dest,
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )
-            .map_err(|e| {
-                ApiError::unaccepted(
-                    ErrorCode::InvalidInput,
-                    RetrySemantics::DoNotRetryFixInput,
-                    format!(
-                        "failed opening restored SQLite DB `{}`: {e}",
-                        dest.display()
-                    ),
-                    redactor,
-                )
-            })?;
-
-            for (table, expected_rows) in &entry.sqlite_table_row_counts {
-                if !table.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-                    return Err(ApiError::unaccepted(
-                        ErrorCode::InvalidInput,
-                        RetrySemantics::DoNotRetryFixInput,
-                        format!("invalid SQLite table identifier `{table}`"),
-                        redactor,
-                    ));
-                }
-                let actual_rows: i64 = conn
-                    .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
-                    .map_err(|e| {
-                        ApiError::unaccepted(
-                            ErrorCode::InvalidInput,
-                            RetrySemantics::DoNotRetryFixInput,
-                            format!("failed counting table `{table}`: {e}"),
-                            redactor,
-                        )
-                    })?;
-                if actual_rows as u64 != *expected_rows {
-                    return Err(ApiError::unaccepted(
-                        ErrorCode::InvalidInput,
-                        RetrySemantics::DoNotRetryFixInput,
-                        format!(
-                            "restored SQLite row count mismatch in `{table}`: expected {expected_rows}, got {actual_rows}"
-                        ),
-                        redactor,
-                    ));
-                }
-                verified_sqlite_rows
-                    .insert(format!("{}:{table}", entry.rel_path), actual_rows as u64);
+        let switch_res: Result<(), std::io::Error> = (|| {
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)?;
             }
+            let tmp_dest = dest.with_extension("restore.tmp");
+            fs::copy(staged_file, &tmp_dest)?;
+            apply_unix_ownership_and_mode(&tmp_dest, entry.uid, entry.gid, entry.mode);
+            fs::rename(&tmp_dest, dest)?;
+            Ok(())
+        })();
 
-            if let Some(exp_login_sha) = &entry.expected_login_record_sha256 {
-                let token_hash: String = conn
-                    .query_row(
-                        "SELECT credential_hash FROM users ORDER BY id ASC LIMIT 1",
-                        [],
-                        |r| r.get(0),
-                    )
-                    .map_err(|e| {
-                        ApiError::unaccepted(
-                            ErrorCode::InvalidInput,
-                            RetrySemantics::DoNotRetryFixInput,
-                            format!("failed verifying restored login table: {e}"),
-                            redactor,
-                        )
-                    })?;
-                if &sha256_hex(token_hash.as_bytes()) != exp_login_sha
-                    && &token_hash != exp_login_sha
-                {
-                    return Err(ApiError::unaccepted(
-                        ErrorCode::InvalidInput,
-                        RetrySemantics::DoNotRetryFixInput,
-                        "restored user login credential digest mismatch",
-                        redactor,
-                    ));
+        if let Err(e) = switch_res {
+            for (rb_dest, prior_opt) in &prior_backups {
+                match prior_opt {
+                    Some(old) => {
+                        let _ = fs::write(rb_dest, old);
+                    }
+                    None => {
+                        let _ = fs::remove_file(rb_dest);
+                    }
                 }
-                verified_login_records += 1;
             }
+            let _ = fs::remove_dir_all(&staging_dir);
+            op.status = OperationStatus::Unresolved;
+            op.finished_at_utc = Some(Utc::now());
+            let _ = store.upsert_operation(&op);
+            return Err(ApiError::accepted_unknown(
+                ErrorCode::AcceptedOutcomeUnresolved,
+                op_id,
+                format!("restore filesystem switch failed and rolled back: {e}"),
+                redactor,
+            ));
         }
 
+        step_records.push(keel_core::StepExecutionRecord {
+            step_index: idx,
+            target_resource: entry.target_path.clone(),
+            pre_digest: prior_backups[idx].1.as_ref().map(|b| sha256_hex(b)),
+            post_digest: Some(entry.sha256.clone()),
+            executed: true,
+            outcome: "restored_verified".to_string(),
+        });
         restored_paths.push(entry.target_path.clone());
     }
+    let _ = fs::remove_dir_all(&staging_dir);
+
+    // 5. Write verified readiness proof for consistency group & commit Operation + Receipt (`R3A.2`)!
+    let proofs_dir = paths.var_lib_keel_dir().join("restore-proofs");
+    let _ = fs::create_dir_all(&proofs_dir);
+    let proof_json = serde_json::json!({
+        "schema": "keel.restore-readiness-proof.v1",
+        "snapshot_id": manifest.snapshot_id,
+        "consistency_group": manifest.consistency_group,
+        "operation_id": op_id,
+        "restored_paths": restored_paths,
+        "verified_sqlite_rows": verified_sqlite_rows,
+        "verified_login_records": verified_login_records,
+        "verified_at_utc": Utc::now(),
+    });
+    let _ = fs::write(
+        proofs_dir.join(format!("{}.json", manifest.consistency_group)),
+        serde_json::to_vec_pretty(&proof_json).unwrap_or_default(),
+    );
+
+    let next_gen = meta.generation + 1;
+    op.status = OperationStatus::Applied;
+    op.after_generation = next_gen;
+    op.finished_at_utc = Some(Utc::now());
+    op.step_records = step_records;
+    let rcpt = Receipt {
+        receipt_id: format!("rcpt-restore-{}", Uuid::new_v4()),
+        operation_id: op_id,
+        plan_id: plan_tag,
+        host_id: meta.host_id,
+        status: OperationStatus::Applied,
+        generation_advanced: true,
+        final_generation: next_gen,
+        summary: format!(
+            "restored verified snapshot `{}` (group `{}`)",
+            manifest.snapshot_id, manifest.consistency_group
+        ),
+        evidence_digests: BTreeMap::new(),
+        unresolved_items: Vec::new(),
+        recovery_options: Vec::new(),
+        recorded_at_utc: Utc::now(),
+    };
+    let _ = store.commit_phase2(next_gen, &[], &[], &op, &rcpt);
+    if authorized_frozen_recovery {
+        let _ = store.set_frozen_reason(None);
+    }
+    let _ = store.export_derived_host_lock(&paths.derived_host_lock_file());
 
     Ok(StatefulRestoreReport {
         snapshot_id: manifest.snapshot_id,

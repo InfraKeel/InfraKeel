@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::model::{
-    CoreError, DriverKind, ExecutionScope, HealthProbeSpec, RollbackTier, TypedValue,
-    UpgradeAuthority,
+    ActionExecutor, ClaimOrigin, Component, CoreError, DriverKind, ExecutionScope, HealthProbeSpec,
+    InstanceBinding, RollbackTier, TypedValue, UpgradeAuthority,
 };
 use crate::{CATALOG_SCHEMA_V1, RECIPE_SCHEMA_V1};
 
@@ -1492,4 +1492,273 @@ pub fn restore_catalog_backup(dir: &Path) -> Result<PathBuf, CoreError> {
     fs::write(&catalog_path, &raw)
         .map_err(|e| CoreError::Io(format!("failed restoring catalog.toml: {e}")))?;
     Ok(catalog_path)
+}
+
+/// Resolves an `InstanceBinding` for `instance_id` against `manifest` (at `recipe_dir`),
+/// expanding all parameters uniformly across files, components, compose paths, timers,
+/// persistent directories, and health probes, and running K08 security lints on the final
+/// rendered systemd units and Compose YAML (`R1.1` / `K08` / `F2`).
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_instance_binding(
+    recipe_dir: &Path,
+    manifest: &RecipeManifest,
+    instance_id: &str,
+    origin: ClaimOrigin,
+    app_version_override: Option<&str>,
+    scope_override: Option<ExecutionScope>,
+    service_user_override: Option<&str>,
+    param_overrides: &BTreeMap<String, TypedValue>,
+) -> Result<InstanceBinding, CoreError> {
+    // Reject unknown input keys so typos or high-risk extra inputs never slip silently.
+    for k in param_overrides.keys() {
+        if !manifest.inputs.contains_key(k) {
+            return Err(CoreError::Validation(format!(
+                "unknown input parameter `{k}` for recipe `{}`",
+                manifest.id
+            )));
+        }
+    }
+
+    let mut effective_params: BTreeMap<String, TypedValue> = BTreeMap::new();
+    let mut string_inputs: BTreeMap<String, String> = BTreeMap::new();
+    for (k, slot) in &manifest.inputs {
+        if let Some(ov) = param_overrides.get(k) {
+            effective_params.insert(k.clone(), ov.clone());
+            string_inputs.insert(k.clone(), ov.as_display_string());
+        } else if let Some(def) = &slot.default {
+            effective_params.insert(k.clone(), def.clone());
+            string_inputs.insert(k.clone(), def.as_display_string());
+        } else if slot.required {
+            return Err(CoreError::Validation(format!(
+                "missing required input parameter `{k}` for recipe `{}` (instance `{instance_id}`)",
+                manifest.id
+            )));
+        }
+    }
+
+    let effective_scope = scope_override.unwrap_or(manifest.scope);
+    let effective_user = service_user_override
+        .map(ToString::to_string)
+        .or_else(|| string_inputs.get("service_user").cloned());
+    if effective_scope == ExecutionScope::User && effective_user.as_deref().unwrap_or("").is_empty()
+    {
+        return Err(CoreError::Validation(format!(
+            "user-scope instance `{instance_id}` (recipe `{}`) requires `service_user`",
+            manifest.id
+        )));
+    }
+
+    let mut findings = Vec::new();
+    let mut rendered_files = BTreeMap::new();
+    let mut rendered_file_contents = BTreeMap::new();
+    for file_spec in &manifest.files {
+        let target_path = render_template_checked(
+            &file_spec.target_path,
+            &string_inputs,
+            &manifest.id,
+            &mut findings,
+        );
+        if !target_path.starts_with('/') || has_parent_dir_traversal(Path::new(&target_path)) {
+            return Err(CoreError::HighRiskFieldRejected(format!(
+                "rendered target_path `{target_path}` for `{instance_id}` escapes root or is non-absolute"
+            )));
+        }
+        let tmpl_path = recipe_dir.join(&file_spec.template);
+        let raw_tmpl = fs::read_to_string(&tmpl_path).map_err(|e| {
+            CoreError::Io(format!(
+                "failed reading template `{}`: {e}",
+                tmpl_path.display()
+            ))
+        })?;
+        let rendered_body =
+            render_template_checked(&raw_tmpl, &string_inputs, &manifest.id, &mut findings);
+
+        if target_path.ends_with(".service") || file_spec.template.contains(".unit") {
+            lint_rendered_systemd_unit(
+                &rendered_body,
+                &manifest.id,
+                &file_spec.template,
+                &mut findings,
+            );
+        }
+        if target_path.ends_with("compose.yaml")
+            || target_path.ends_with("compose.yml")
+            || target_path.ends_with("docker-compose.yml")
+        {
+            lint_rendered_compose(
+                &rendered_body,
+                &manifest.id,
+                &file_spec.template,
+                &mut findings,
+            );
+        }
+
+        let mut h = Sha256::new();
+        h.update(rendered_body.as_bytes());
+        let sha = hex::encode(h.finalize());
+        rendered_file_contents.insert(target_path.clone(), rendered_body);
+        if rendered_files
+            .insert(
+                target_path.clone(),
+                (sha, file_spec.shared_ingress_consumer),
+            )
+            .is_some()
+        {
+            return Err(CoreError::Conflict(format!(
+                "instance `{instance_id}` renders duplicate target file `{target_path}`"
+            )));
+        }
+    }
+
+    let mut rendered_probes = Vec::new();
+    for p in &manifest.health_checks {
+        let target =
+            render_template_checked(&p.target, &string_inputs, &manifest.id, &mut findings);
+        rendered_probes.push(HealthProbeSpec {
+            id: p.id.clone(),
+            kind: p.kind,
+            target,
+            timeout_secs: p.timeout_secs,
+            expected_status: p.expected_status,
+        });
+    }
+
+    let mut rendered_components = Vec::new();
+    let mut rendered_compose_projects: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for comp in &manifest.components {
+        let runtime_ref = render_template_checked(
+            &comp.runtime_ref,
+            &string_inputs,
+            &manifest.id,
+            &mut findings,
+        );
+        let comp_scope = Some(scope_override.or(comp.scope).unwrap_or(effective_scope));
+        if let Some(proj_raw) = &comp.compose_project {
+            let proj =
+                render_template_checked(proj_raw, &string_inputs, &manifest.id, &mut findings);
+            let mut cfiles = Vec::new();
+            for cf in &comp.compose_files {
+                let rcf = render_template_checked(cf, &string_inputs, &manifest.id, &mut findings);
+                cfiles.push(rcf);
+            }
+            let entry = rendered_compose_projects.entry(proj).or_default();
+            for cf in cfiles {
+                if !entry.contains(&cf) {
+                    entry.push(cf);
+                }
+            }
+        }
+        rendered_components.push(Component {
+            component_id: comp.id.clone(),
+            driver: comp.driver,
+            runtime_ref,
+            scope: comp_scope,
+            service_user: effective_user.clone(),
+            version_pin: app_version_override
+                .map(ToString::to_string)
+                .or_else(|| manifest.source.default_version.clone()),
+            digest_pin: comp
+                .image_digest
+                .clone()
+                .or_else(|| manifest.source.digest_pin.clone()),
+            health_probes: rendered_probes.clone(),
+        });
+    }
+
+    let mut rendered_timers = Vec::new();
+    for t in &manifest.timers {
+        rendered_timers.push(render_template_checked(
+            &t.unit_name,
+            &string_inputs,
+            &manifest.id,
+            &mut findings,
+        ));
+    }
+
+    let mut rendered_persistent_paths = Vec::new();
+    for pr in &manifest.persistent_resources {
+        let rp = render_template_checked(&pr.path, &string_inputs, &manifest.id, &mut findings);
+        if !rp.starts_with('/') || has_parent_dir_traversal(Path::new(&rp)) {
+            return Err(CoreError::HighRiskFieldRejected(format!(
+                "persistent resource path `{rp}` for `{instance_id}` is invalid"
+            )));
+        }
+        rendered_persistent_paths.push(rp);
+    }
+
+    if let Some(err_f) = findings.iter().find(|f| f.severity == LintSeverity::Error) {
+        let is_high_risk = err_f.code.contains("REJECTED")
+            || err_f.code.contains("ESCAPE")
+            || err_f.code.contains("UNAPPROVED")
+            || err_f.code.contains("FORBIDDEN")
+            || err_f.code.contains("OVERPRIVILEGED");
+        if is_high_risk {
+            return Err(CoreError::HighRiskFieldRejected(format!(
+                "[{}] {}",
+                err_f.code, err_f.message
+            )));
+        }
+        return Err(CoreError::Validation(format!(
+            "[{}] {}",
+            err_f.code, err_f.message
+        )));
+    }
+
+    let mut action_executors = BTreeMap::new();
+    for ro in ["status", "logs", "probe", "diff", "detach"] {
+        action_executors.insert(ro.to_string(), ActionExecutor::LocalDriver);
+    }
+    let runtime_exec = if manifest.upgrade.authority == UpgradeAuthority::ManualOnly {
+        ActionExecutor::ObserveOnly
+    } else {
+        ActionExecutor::LocalDriver
+    };
+    for lc in ["start", "stop", "restart", "reload"] {
+        action_executors.insert(lc.to_string(), runtime_exec);
+    }
+    let config_exec = if origin == ClaimOrigin::SharedReference {
+        ActionExecutor::ObserveOnly
+    } else {
+        runtime_exec
+    };
+    action_executors.insert("configure".to_string(), config_exec);
+    let upg_exec = match manifest.upgrade.authority {
+        UpgradeAuthority::Keel => ActionExecutor::LocalDriver,
+        UpgradeAuthority::Upstream => ActionExecutor::UpstreamAdapter,
+        UpgradeAuthority::ManualOnly => ActionExecutor::Denied,
+    };
+    action_executors.insert("upgrade".to_string(), upg_exec);
+    let uninst_exec = if origin == ClaimOrigin::ManagedCreated {
+        ActionExecutor::LocalDriver
+    } else {
+        ActionExecutor::Denied
+    };
+    action_executors.insert("uninstall".to_string(), uninst_exec);
+
+    let app_version = app_version_override
+        .map(ToString::to_string)
+        .or_else(|| manifest.source.default_version.clone())
+        .unwrap_or_else(|| "inherited".to_string());
+
+    Ok(InstanceBinding {
+        instance_id: instance_id.to_string(),
+        recipe_id: manifest.id.clone(),
+        recipe_version: manifest.version.clone(),
+        recipe_spec_digest: manifest.spec_digest(),
+        app_version,
+        driver: manifest.driver,
+        scope: effective_scope,
+        service_user: effective_user,
+        origin,
+        upgrade_authority: manifest.upgrade.authority,
+        action_executors,
+        params: effective_params,
+        rendered_files,
+        rendered_file_contents,
+        rendered_components,
+        rendered_compose_projects,
+        rendered_timers,
+        rendered_persistent_paths,
+        rendered_probes,
+    })
 }

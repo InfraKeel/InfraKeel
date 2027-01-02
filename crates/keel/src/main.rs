@@ -1,11 +1,13 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use keel::{ManagementCommand, ManagementService};
-use keel_api::SecretRedactor;
-use keel_core::{Capability, DriverKind, ExecutionScope};
-use keel_host::{RpcEndpoint, RpcServerConfig};
+use keel::{ManagementCommand, ManagementService, parse_inputs_file};
+use keel_api::{ApiError, ApiResponse, ErrorCode, RetrySemantics, SecretRedactor};
+use keel_core::{Capability, DriverKind, ExecutionScope, TypedValue};
+use keel_host::{RpcEndpoint, RpcServerConfig, ServiceLifecycleAction};
+use uuid::Uuid;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -30,9 +32,9 @@ struct Cli {
     #[arg(long, global = true)]
     idempotency_key: Option<String>,
 
-    /// Optional credential/token flag (automatically scrubbed by SecretRedactor)
-    #[arg(long, global = true, hide = true)]
-    token: Option<String>,
+    /// Non-argv credential file(s) registered into SecretRedactor without exposing values in /proc/<pid>/cmdline (K05)
+    #[arg(long = "secret-file", global = true)]
+    secret_files: Vec<PathBuf>,
 
     #[command(subcommand)]
     command: Commands,
@@ -49,6 +51,18 @@ enum Commands {
         sub: AdoptSub,
     },
 
+    /// Plan three-axis configuration updates for a claimed instance
+    Config {
+        #[command(subcommand)]
+        sub: ConfigSub,
+    },
+
+    /// Plan version upgrades (including single-component Compose upgrades) for a claimed instance
+    Upgrade {
+        #[command(subcommand)]
+        sub: UpgradeSub,
+    },
+
     /// Apply a previously generated and bound plan
     Apply {
         /// Plan identifier (`plan-...`)
@@ -60,7 +74,21 @@ enum Commands {
     },
 
     /// Detach a claimed instance with zero deletions and zero service restarts
-    Detach { instance_id: String },
+    Detach {
+        instance_id: String,
+        /// Hand management authority back to a legacy writer (freezes if post-adoption mutations exist)
+        #[arg(long)]
+        handback_legacy: bool,
+    },
+
+    /// Uninstall a claimed instance across 5 resource classes (preserves persistent data unless --purge --approve-purge)
+    Uninstall {
+        instance_id: String,
+        #[arg(long)]
+        purge: bool,
+        #[arg(long)]
+        approve_purge: bool,
+    },
 
     /// Verify current host claims, derived lock consistency, and health states
     Verify,
@@ -155,6 +183,42 @@ enum AdoptSub {
         catalog: PathBuf,
         #[arg(long)]
         instance: Option<String>,
+        #[arg(long)]
+        inputs_file: Option<PathBuf>,
+        #[arg(long)]
+        inputs_section: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ConfigSub {
+    /// Build a configuration update plan for a claimed instance
+    Plan {
+        instance_id: String,
+        #[arg(long)]
+        catalog: PathBuf,
+        #[arg(long)]
+        inputs_file: Option<PathBuf>,
+        #[arg(long)]
+        inputs_section: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum UpgradeSub {
+    /// Build an application upgrade plan for a claimed instance
+    Plan {
+        instance_id: String,
+        #[arg(long)]
+        catalog: PathBuf,
+        #[arg(long)]
+        to_version: String,
+        #[arg(long)]
+        component: Option<String>,
+        #[arg(long)]
+        inputs_file: Option<PathBuf>,
+        #[arg(long)]
+        inputs_section: Option<String>,
     },
 }
 
@@ -181,6 +245,25 @@ enum CatalogSub {
         dry_run: bool,
         #[arg(long)]
         restore_backup: bool,
+    },
+    /// Selectively fetch only `catalog.toml` and one recipe at a pinned 40-hex commit SHA without full git clone
+    Fetch {
+        #[arg(long)]
+        base_url: String,
+        #[arg(long)]
+        revision: String,
+        #[arg(long)]
+        recipe: String,
+        #[arg(long)]
+        out_dir: PathBuf,
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
+        #[arg(long, default_value_t = 1_048_576)]
+        max_bytes: usize,
+        #[arg(long, default_value_t = 32)]
+        max_requests: usize,
+        #[arg(long, default_value_t = 15)]
+        timeout_secs: u64,
     },
 }
 
@@ -263,6 +346,36 @@ enum ServiceSub {
     },
     /// Inspect Nginx shared includes, symlinks, and TLS certificate fingerprints
     NginxTopology,
+    /// Show desired, last-committed, and live-observed status for a claimed instance
+    Status { instance_id: String },
+    /// Read bounded, redacted runtime logs for a claimed instance
+    Logs {
+        instance_id: String,
+        #[arg(long, default_value_t = 50)]
+        lines: usize,
+    },
+    /// Evaluate declared health probes for a claimed instance
+    Probe { instance_id: String },
+    /// Compute three-axis diff (app version, recipe spec, parameters) for a claimed instance
+    Diff {
+        instance_id: String,
+        #[arg(long)]
+        catalog: Option<PathBuf>,
+        #[arg(long)]
+        to_version: Option<String>,
+        #[arg(long)]
+        inputs_file: Option<PathBuf>,
+        #[arg(long)]
+        inputs_section: Option<String>,
+    },
+    /// Start a claimed instance
+    Start { instance_id: String },
+    /// Stop a claimed instance
+    Stop { instance_id: String },
+    /// Restart a claimed instance
+    Restart { instance_id: String },
+    /// Reload a claimed instance (runs pre-reload config validation for Nginx)
+    Reload { instance_id: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -291,6 +404,10 @@ enum BundleSub {
         instance: Option<String>,
         #[arg(long)]
         data_verified_ready: bool,
+        #[arg(long)]
+        inputs_file: Option<PathBuf>,
+        #[arg(long)]
+        inputs_section: Option<String>,
     },
 }
 
@@ -419,21 +536,142 @@ fn default_root_path() -> PathBuf {
     }
 }
 
+fn emit_early_failure(err: ApiError, want_json: bool, redactor: &SecretRedactor) -> ExitCode {
+    let resp = ApiResponse::<serde_json::Value>::failure(format!("req-{}", Uuid::new_v4()), err);
+    if want_json {
+        println!("{}", resp.to_redacted_json(redactor));
+    } else if let Some(e) = &resp.error {
+        eprintln!(
+            "{}",
+            redactor.redact_str(&format!(
+                "error[{}] (acceptance={:?}, retry={:?}): {}",
+                serde_json::to_string(&e.code)
+                    .unwrap_or_default()
+                    .trim_matches('"'),
+                e.acceptance,
+                e.retry,
+                e.message
+            ))
+        );
+    }
+    ExitCode::from(resp.exit_code.clamp(0, 255) as u8)
+}
+
+fn load_optional_inputs(
+    inputs_file: Option<&PathBuf>,
+    inputs_section: Option<&str>,
+    redactor: &SecretRedactor,
+) -> Result<BTreeMap<String, TypedValue>, ApiError> {
+    match inputs_file {
+        Some(p) => parse_inputs_file(p, inputs_section, redactor),
+        None => Ok(BTreeMap::new()),
+    }
+}
+
 fn main() -> ExitCode {
     let raw_argv: Vec<String> = std::env::args().collect();
-    let cli = Cli::parse();
+    let want_json_early = raw_argv.iter().any(|a| a == "--json");
 
     let mut redactor = SecretRedactor::new();
-    if let Some(tok) = &cli.token {
-        redactor.register_secret(tok.clone());
-    }
     for (k, v) in std::env::vars() {
         let upper = k.to_ascii_uppercase();
         if upper.contains("SECRET") || upper.contains("TOKEN") || upper.contains("PASSWORD") {
             redactor.register_secret(v);
         }
     }
+
+    // K05 hard guard: forbid plaintext CLI credential flags (`--token`, `--password`, `--secret`)
+    // while scrubbing any supplied value before emitting JSON/text diagnostics.
+    let mut forbidden_flag: Option<String> = None;
+    let mut idx = 1usize;
+    while idx < raw_argv.len() {
+        let arg = &raw_argv[idx];
+        if arg == "--token" || arg == "--password" || arg == "--secret" {
+            forbidden_flag = Some(arg.clone());
+            if let Some(val) = raw_argv.get(idx + 1) {
+                redactor.register_secret(val.clone());
+            }
+            idx += 2;
+            continue;
+        }
+        for prefix in ["--token=", "--password=", "--secret="] {
+            if let Some(val) = arg.strip_prefix(prefix) {
+                forbidden_flag = Some(prefix.trim_end_matches('=').to_string());
+                redactor.register_secret(val.to_string());
+            }
+        }
+        idx += 1;
+    }
     let _sanitized_argv = redactor.sanitize_argv(&raw_argv);
+
+    if let Some(flag_name) = forbidden_flag {
+        let err = ApiError::unaccepted(
+            ErrorCode::HighRiskFieldRejected,
+            RetrySemantics::DoNotRetryFixInput,
+            format!(
+                "plaintext CLI credential flag `{flag_name}` is forbidden (K05); pass credentials via `--secret-file <path>` or credential files so secrets never enter /proc/<pid>/cmdline"
+            ),
+            &redactor,
+        );
+        return emit_early_failure(err, want_json_early, &redactor);
+    }
+
+    let cli = match Cli::try_parse() {
+        Ok(c) => c,
+        Err(clap_err) => {
+            use clap::error::ErrorKind;
+            if matches!(
+                clap_err.kind(),
+                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+            ) {
+                print!("{}", redactor.redact_str(&clap_err.to_string()));
+                return ExitCode::SUCCESS;
+            }
+            if want_json_early {
+                let err = ApiError::unaccepted(
+                    ErrorCode::InvalidInput,
+                    RetrySemantics::DoNotRetryFixInput,
+                    clap_err.to_string(),
+                    &redactor,
+                );
+                return emit_early_failure(err, true, &redactor);
+            }
+            eprint!("{}", redactor.redact_str(&clap_err.to_string()));
+            return ExitCode::from(2);
+        }
+    };
+
+    for sf in &cli.secret_files {
+        match std::fs::read_to_string(sf) {
+            Ok(contents) => {
+                let trimmed = contents.trim();
+                if !trimmed.is_empty() {
+                    redactor.register_secret(trimmed.to_string());
+                }
+                for line in contents.lines() {
+                    let l = line.trim();
+                    if !l.is_empty() {
+                        redactor.register_secret(l.to_string());
+                        if let Some((_, val)) = l.split_once('=') {
+                            let v = val.trim().trim_matches('"').trim_matches('\'');
+                            if !v.is_empty() {
+                                redactor.register_secret(v.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                let err = ApiError::unaccepted(
+                    ErrorCode::InvalidInput,
+                    RetrySemantics::DoNotRetryFixInput,
+                    format!("failed reading `--secret-file {}`: {e}", sf.display()),
+                    &redactor,
+                );
+                return emit_early_failure(err, cli.json, &redactor);
+            }
+        }
+    }
 
     let root = cli
         .root
@@ -443,16 +681,71 @@ fn main() -> ExitCode {
         .principal
         .or_else(|| std::env::var("KEEL_PRINCIPAL").ok())
         .unwrap_or_else(|| "local-operator".to_string());
-    let mut service = ManagementService::new_linux(root.clone(), principal, redactor);
+    let want_json = cli.json;
+    let mut service = ManagementService::new_linux(root.clone(), principal, redactor.clone());
     service.idempotency_key = cli.idempotency_key;
 
     let cmd = match cli.command {
         Commands::Inspect => ManagementCommand::Inspect,
         Commands::Adopt {
-            sub: AdoptSub::Plan { catalog, instance },
-        } => ManagementCommand::AdoptPlan {
-            catalog_dir: catalog,
-            instance,
+            sub:
+                AdoptSub::Plan {
+                    catalog,
+                    instance,
+                    inputs_file,
+                    inputs_section,
+                },
+        } => {
+            match load_optional_inputs(inputs_file.as_ref(), inputs_section.as_deref(), &redactor) {
+                Ok(params) if params.is_empty() => ManagementCommand::AdoptPlan {
+                    catalog_dir: catalog,
+                    instance,
+                },
+                Ok(params) => ManagementCommand::AdoptPlanWithParams {
+                    catalog_dir: catalog,
+                    instance,
+                    params,
+                },
+                Err(e) => return emit_early_failure(e, want_json, &redactor),
+            }
+        }
+        Commands::Config {
+            sub:
+                ConfigSub::Plan {
+                    instance_id,
+                    catalog,
+                    inputs_file,
+                    inputs_section,
+                },
+        } => match load_optional_inputs(inputs_file.as_ref(), inputs_section.as_deref(), &redactor)
+        {
+            Ok(params) => ManagementCommand::ConfigPlan {
+                instance_id,
+                catalog_dir: catalog,
+                params,
+            },
+            Err(e) => return emit_early_failure(e, want_json, &redactor),
+        },
+        Commands::Upgrade {
+            sub:
+                UpgradeSub::Plan {
+                    instance_id,
+                    catalog,
+                    to_version,
+                    component,
+                    inputs_file,
+                    inputs_section,
+                },
+        } => match load_optional_inputs(inputs_file.as_ref(), inputs_section.as_deref(), &redactor)
+        {
+            Ok(params) => ManagementCommand::UpgradePlan {
+                instance_id,
+                catalog_dir: catalog,
+                to_version,
+                component,
+                params,
+            },
+            Err(e) => return emit_early_failure(e, want_json, &redactor),
         },
         Commands::Apply { plan_id, target } => match plan_id {
             Some(pid) => ManagementCommand::Apply {
@@ -461,7 +754,28 @@ fn main() -> ExitCode {
             },
             None => ManagementCommand::RequireInteractiveConfirmation,
         },
-        Commands::Detach { instance_id } => ManagementCommand::Detach { instance_id },
+        Commands::Detach {
+            instance_id,
+            handback_legacy,
+        } => {
+            if handback_legacy {
+                ManagementCommand::DetachWithHandback {
+                    instance_id,
+                    handback_legacy: true,
+                }
+            } else {
+                ManagementCommand::Detach { instance_id }
+            }
+        }
+        Commands::Uninstall {
+            instance_id,
+            purge,
+            approve_purge,
+        } => ManagementCommand::Uninstall {
+            instance_id,
+            purge,
+            approve_purge,
+        },
         Commands::Verify => ManagementCommand::Verify,
         Commands::History => ManagementCommand::History,
         Commands::Operation {
@@ -478,6 +792,25 @@ fn main() -> ExitCode {
                 dir,
                 dry_run,
                 restore_backup,
+            },
+            CatalogSub::Fetch {
+                base_url,
+                revision,
+                recipe,
+                out_dir,
+                cache_dir,
+                max_bytes,
+                max_requests,
+                timeout_secs,
+            } => ManagementCommand::CatalogFetch {
+                base_url,
+                revision,
+                recipe_id: recipe,
+                out_dir,
+                cache_dir,
+                max_bytes,
+                max_requests,
+                timeout_secs,
             },
         },
         Commands::Recipe { sub } => match sub {
@@ -516,6 +849,46 @@ fn main() -> ExitCode {
                 live,
             },
             ServiceSub::NginxTopology => ManagementCommand::ServiceNginxTopology,
+            ServiceSub::Status { instance_id } => ManagementCommand::ServiceStatus { instance_id },
+            ServiceSub::Logs { instance_id, lines } => {
+                ManagementCommand::ServiceLogs { instance_id, lines }
+            }
+            ServiceSub::Probe { instance_id } => ManagementCommand::ServiceProbe { instance_id },
+            ServiceSub::Diff {
+                instance_id,
+                catalog,
+                to_version,
+                inputs_file,
+                inputs_section,
+            } => match load_optional_inputs(
+                inputs_file.as_ref(),
+                inputs_section.as_deref(),
+                &redactor,
+            ) {
+                Ok(params) => ManagementCommand::ServiceDiff {
+                    instance_id,
+                    catalog_dir: catalog,
+                    to_version,
+                    params,
+                },
+                Err(e) => return emit_early_failure(e, want_json, &redactor),
+            },
+            ServiceSub::Start { instance_id } => ManagementCommand::ServiceLifecycle {
+                instance_id,
+                action: ServiceLifecycleAction::Start,
+            },
+            ServiceSub::Stop { instance_id } => ManagementCommand::ServiceLifecycle {
+                instance_id,
+                action: ServiceLifecycleAction::Stop,
+            },
+            ServiceSub::Restart { instance_id } => ManagementCommand::ServiceLifecycle {
+                instance_id,
+                action: ServiceLifecycleAction::Restart,
+            },
+            ServiceSub::Reload { instance_id } => ManagementCommand::ServiceLifecycle {
+                instance_id,
+                action: ServiceLifecycleAction::Reload,
+            },
         },
         Commands::Bundle { sub } => match sub {
             BundleSub::Pack {
@@ -537,10 +910,25 @@ fn main() -> ExitCode {
                 bundle,
                 instance,
                 data_verified_ready,
-            } => ManagementCommand::BundleInstall {
-                bundle_path: bundle,
-                instance_id: instance,
-                data_verified_ready,
+                inputs_file,
+                inputs_section,
+            } => match load_optional_inputs(
+                inputs_file.as_ref(),
+                inputs_section.as_deref(),
+                &redactor,
+            ) {
+                Ok(params) if params.is_empty() => ManagementCommand::BundleInstall {
+                    bundle_path: bundle,
+                    instance_id: instance,
+                    data_verified_ready,
+                },
+                Ok(params) => ManagementCommand::BundleInstallWithParams {
+                    bundle_path: bundle,
+                    instance_id: instance,
+                    params,
+                    data_verified_ready,
+                },
+                Err(e) => return emit_early_failure(e, want_json, &redactor),
             },
         },
         Commands::Backup {

@@ -14,11 +14,12 @@ use keel_api::{
 };
 use keel_core::{Capability, Operation, OperationStatus, Plan, Receipt};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{
     FreshInstallReport, HostBackend, HostEngine, HostPaths, InspectReport, LinuxHostBackend,
-    StateStore, SyntheticHostBackend, fresh_install_from_recipe_dir, verify_and_extract_bundle,
+    StateStore, SyntheticHostBackend, verify_and_extract_bundle,
 };
 
 pub const FLEET_INVENTORY_SCHEMA_V1: &str = "keel.fleet.v1";
@@ -709,11 +710,14 @@ impl<B: HostBackend> RpcEndpoint<B> {
             }
             RpcMethodPayload::ApplyPlan { plan_id } => {
                 let idem_key = req.idempotency_key.clone().unwrap();
-                if let Some(replay) = self.check_idempotent_replay(&idem_key) {
-                    return (
-                        ApiResponse::success(req_id, serde_json::to_value(replay).unwrap()),
-                        false,
-                    );
+                if let Some(replay_resp) = self.check_idempotent_replay(
+                    &req_id,
+                    &idem_key,
+                    &plan_id,
+                    &actual_host_id,
+                    actual_epoch,
+                ) {
+                    return (replay_resp, false);
                 }
                 let sub_req = self.rebind_request(
                     &req_id,
@@ -758,44 +762,30 @@ impl<B: HostBackend> RpcEndpoint<B> {
                 data_verified_ready,
             } => {
                 let idem_key = req.idempotency_key.clone().unwrap();
-                if let Some(replay) = self.check_idempotent_replay(&idem_key) {
-                    return (
-                        ApiResponse::success(req_id, serde_json::to_value(replay).unwrap()),
-                        false,
-                    );
-                }
-
-                // Durable acceptance BEFORE executing bundle install (`K39` / `A21` / `B13`)!
-                let store = match StateStore::open_or_init(
-                    &self.engine.paths.state_db_file(),
+                let bundle_tag = compute_bundle_idem_tag(
+                    &bundle_path,
+                    instance_id.as_deref(),
+                    data_verified_ready,
+                );
+                if let Some(replay_resp) = self.check_idempotent_replay(
+                    &req_id,
+                    &idem_key,
+                    &bundle_tag,
                     &actual_host_id,
                     actual_epoch,
                 ) {
-                    Ok(s) => s,
-                    Err(msg) => {
-                        return (
-                            ApiResponse::failure(
-                                req_id,
-                                ApiError::unaccepted(
-                                    ErrorCode::InternalHostError,
-                                    RetrySemantics::DoNotRetryFixInput,
-                                    msg,
-                                    &self.engine.redactor,
-                                ),
-                            ),
-                            false,
-                        );
-                    }
-                };
+                    return (replay_resp, false);
+                }
 
-                // Verify bundle first BEFORE accepting durable mutation so tampered/missing bundles stay `NotAccepted` (`K31`)!
+                // Verify bundle archive first; if tampered or missing, record FailedPrecheck under idem_key so
+                // subsequent retries with the same idem_key return FailedPrecheck (`NotAccepted`) rather than falsely succeeding (`F7` / `K38` / `K39`)!
                 let stage_dir = self
                     .engine
                     .paths
                     .var_lib_keel_dir()
                     .join("rpc-bundle-staging")
                     .join(Uuid::new_v4().to_string());
-                let (manifest, extracted_recipe_dir) = match verify_and_extract_bundle(
+                let (_manifest, extracted_recipe_dir) = match verify_and_extract_bundle(
                     &bundle_path,
                     &detected.arch,
                     &stage_dir,
@@ -804,89 +794,116 @@ impl<B: HostBackend> RpcEndpoint<B> {
                     Ok(pair) => pair,
                     Err(e) => {
                         let _ = fs::remove_dir_all(&stage_dir);
+                        if let Ok(store) = StateStore::open_or_init(
+                            &self.engine.paths.state_db_file(),
+                            &actual_host_id,
+                            actual_epoch,
+                        ) {
+                            let failed_op = Operation {
+                                operation_id: format!("op-rpc-precheck-{}", Uuid::new_v4()),
+                                idempotency_key: idem_key,
+                                plan_id: bundle_tag,
+                                host_id: actual_host_id,
+                                trust_epoch: actual_epoch,
+                                principal: self.config.authenticated_principal.clone(),
+                                accepted_at_utc: Utc::now(),
+                                finished_at_utc: Some(Utc::now()),
+                                status: OperationStatus::FailedPrecheck,
+                                before_generation: actual_gen,
+                                after_generation: actual_gen,
+                                step_records: Vec::new(),
+                            };
+                            let _ = store.upsert_operation(&failed_op);
+                        }
                         return (ApiResponse::failure(req_id, e), false);
                     }
                 };
 
-                let op_id = format!("op-rpc-{}", Uuid::new_v4());
-                let plan_ref = format!("bundle:{}:{}", manifest.recipe_id, manifest.recipe_version);
-                let mut op = Operation {
-                    operation_id: op_id,
-                    idempotency_key: idem_key.clone(),
-                    plan_id: plan_ref.clone(),
-                    host_id: actual_host_id.clone(),
-                    trust_epoch: actual_epoch,
-                    principal: self.config.authenticated_principal.clone(),
-                    accepted_at_utc: Utc::now(),
-                    finished_at_utc: None,
-                    status: OperationStatus::Accepted,
-                    before_generation: actual_gen,
-                    after_generation: actual_gen,
-                    step_records: Vec::new(),
-                };
-                if let Err(msg) = store.upsert_operation(&op) {
-                    let _ = fs::remove_dir_all(&stage_dir);
-                    return (
-                        ApiResponse::failure(
-                            req_id,
-                            ApiError::unaccepted(
-                                ErrorCode::InternalHostError,
-                                RetrySemantics::DoNotRetryFixInput,
-                                msg,
-                                &self.engine.redactor,
-                            ),
-                        ),
-                        false,
-                    );
-                }
-
-                let install_res = fresh_install_from_recipe_dir(
+                // Single atomic commit inside `fresh_install_from_recipe_dir_with_context` (eliminating outer double-commit `R4.1` / `F7`)!
+                let install_res = crate::bundle_restore::fresh_install_from_recipe_dir_with_context(
                     &self.engine.paths,
                     &self.engine.backend,
                     &extracted_recipe_dir,
                     instance_id.as_deref(),
                     &BTreeMap::new(),
                     data_verified_ready,
+                    Some(&idem_key),
+                    Some(&self.config.authenticated_principal),
+                    Some(&bundle_tag),
                     &self.engine.redactor,
                 );
                 let _ = fs::remove_dir_all(&stage_dir);
 
                 match install_res {
                     Ok(rep) => {
-                        op.status = OperationStatus::Applied;
-                        op.finished_at_utc = Some(Utc::now());
-                        op.after_generation = rep.generation;
-                        let summary = format!(
-                            "installed `{}` (already_installed={}) generation={}",
-                            rep.instance_id, rep.already_installed, rep.generation
-                        );
-                        let rcpt = Receipt {
-                            receipt_id: format!("rcpt-rpc-{}", Uuid::new_v4()),
-                            operation_id: op.operation_id.clone(),
-                            plan_id: plan_ref,
-                            host_id: actual_host_id,
-                            status: OperationStatus::Applied,
-                            generation_advanced: rep.generation > actual_gen,
-                            final_generation: rep.generation,
-                            summary,
-                            evidence_digests: rep.file_digests.clone(),
-                            unresolved_items: Vec::new(),
-                            recovery_options: Vec::new(),
-                            recorded_at_utc: Utc::now(),
-                        };
-                        let _ = store.commit_phase2(rep.generation, &[], &[], &op, &rcpt);
-                        let _ = store.record_fleet_audit(
+                        let store =
+                            match StateStore::open_existing(&self.engine.paths.state_db_file()) {
+                                Ok(s) => s,
+                                Err(msg) => {
+                                    return (
+                                        ApiResponse::failure(
+                                            req_id,
+                                            ApiError::unaccepted(
+                                                ErrorCode::InternalHostError,
+                                                RetrySemantics::QueryOperationByIdempotencyKey,
+                                                msg,
+                                                &self.engine.redactor,
+                                            ),
+                                        ),
+                                        false,
+                                    );
+                                }
+                            };
+                        if let Err(audit_err) = store.record_fleet_audit(
                             &format!("audit-{}", Uuid::new_v4()),
                             &self.config.authenticated_principal,
                             &format!(
                                 "rpc install_bundle idem={idem_key} instance={} gen={}",
                                 rep.instance_id, rep.generation
                             ),
-                        );
+                        ) {
+                            return (
+                                ApiResponse::failure(
+                                    req_id,
+                                    ApiError::accepted_unknown(
+                                        ErrorCode::InternalHostError,
+                                        rep.operation_id.clone().unwrap_or_default(),
+                                        format!("target fleet audit write failed: {audit_err}"),
+                                        &self.engine.redactor,
+                                    ),
+                                ),
+                                false,
+                            );
+                        }
+                        let op = store
+                            .find_operation_by_idempotency_key(&idem_key)
+                            .ok()
+                            .flatten()
+                            .unwrap_or_else(|| Operation {
+                                operation_id: rep
+                                    .operation_id
+                                    .clone()
+                                    .unwrap_or_else(|| format!("op-rpc-{}", Uuid::new_v4())),
+                                idempotency_key: idem_key,
+                                plan_id: bundle_tag,
+                                host_id: actual_host_id.clone(),
+                                trust_epoch: actual_epoch,
+                                principal: self.config.authenticated_principal.clone(),
+                                accepted_at_utc: Utc::now(),
+                                finished_at_utc: Some(Utc::now()),
+                                status: OperationStatus::Applied,
+                                before_generation: actual_gen,
+                                after_generation: rep.generation,
+                                step_records: Vec::new(),
+                            });
+                        let rcpt = store
+                            .get_receipt_for_operation(&op.operation_id)
+                            .ok()
+                            .flatten();
                         let out = RpcWriteOutcome {
                             idempotent_replay: false,
                             operation: op,
-                            receipt: Some(rcpt),
+                            receipt: rcpt,
                             install_report: Some(rep),
                         };
                         (
@@ -895,24 +912,51 @@ impl<B: HostBackend> RpcEndpoint<B> {
                         )
                     }
                     Err(e) => {
-                        op.status = if e.acceptance == AcceptanceState::AcceptedOutcomeUnknown {
-                            OperationStatus::Unresolved
-                        } else {
-                            OperationStatus::FailedPrecheck
-                        };
-                        op.finished_at_utc = Some(Utc::now());
-                        let _ = store.upsert_operation(&op);
+                        if let Ok(store) = StateStore::open_or_init(
+                            &self.engine.paths.state_db_file(),
+                            &actual_host_id,
+                            actual_epoch,
+                        ) && store
+                            .find_operation_by_idempotency_key(&idem_key)
+                            .ok()
+                            .flatten()
+                            .is_none()
+                        {
+                            let failed_op = Operation {
+                                operation_id: format!("op-rpc-failed-{}", Uuid::new_v4()),
+                                idempotency_key: idem_key,
+                                plan_id: bundle_tag,
+                                host_id: actual_host_id,
+                                trust_epoch: actual_epoch,
+                                principal: self.config.authenticated_principal.clone(),
+                                accepted_at_utc: Utc::now(),
+                                finished_at_utc: Some(Utc::now()),
+                                status: if e.acceptance == AcceptanceState::AcceptedOutcomeUnknown {
+                                    OperationStatus::Unresolved
+                                } else {
+                                    OperationStatus::FailedPrecheck
+                                },
+                                before_generation: actual_gen,
+                                after_generation: actual_gen,
+                                step_records: Vec::new(),
+                            };
+                            let _ = store.upsert_operation(&failed_op);
+                        }
                         (ApiResponse::failure(req_id, e), false)
                     }
                 }
             }
             RpcMethodPayload::Detach { instance_id } => {
                 let idem_key = req.idempotency_key.clone().unwrap();
-                if let Some(replay) = self.check_idempotent_replay(&idem_key) {
-                    return (
-                        ApiResponse::success(req_id, serde_json::to_value(replay).unwrap()),
-                        false,
-                    );
+                let detach_tag = format!("detach:{instance_id}");
+                if let Some(replay_resp) = self.check_idempotent_replay(
+                    &req_id,
+                    &idem_key,
+                    &detach_tag,
+                    &actual_host_id,
+                    actual_epoch,
+                ) {
+                    return (replay_resp, false);
                 }
                 let sub_req = self.rebind_request(
                     &req_id,
@@ -954,7 +998,14 @@ impl<B: HostBackend> RpcEndpoint<B> {
         }
     }
 
-    fn check_idempotent_replay(&self, idem_key: &str) -> Option<RpcWriteOutcome> {
+    fn check_idempotent_replay(
+        &self,
+        req_id: &str,
+        idem_key: &str,
+        expected_plan_tag: &str,
+        actual_host_id: &str,
+        actual_epoch: u64,
+    ) -> Option<ApiResponse<serde_json::Value>> {
         let store = StateStore::open_readonly_if_exists(&self.engine.paths.state_db_file())
             .ok()
             .flatten()?;
@@ -962,16 +1013,67 @@ impl<B: HostBackend> RpcEndpoint<B> {
             .find_operation_by_idempotency_key(idem_key)
             .ok()
             .flatten()?;
+
+        // Verify idempotency key binding (`R4.1`: target, epoch, principal, action, and parameter digest must match!)
+        if op.host_id != actual_host_id
+            || op.trust_epoch != actual_epoch
+            || op.principal != self.config.authenticated_principal
+            || (op.plan_id != expected_plan_tag && op.plan_id != "direct-detach")
+        {
+            return Some(ApiResponse::failure(
+                req_id.to_string(),
+                ApiError::unaccepted(
+                    ErrorCode::ConflictOrDrift,
+                    RetrySemantics::DoNotRetryFixInput,
+                    format!(
+                        "idempotency_key `{idem_key}` reused with mismatched target/epoch/principal or request payload (`{}` vs `{expected_plan_tag}`)",
+                        op.plan_id
+                    ),
+                    &self.engine.redactor,
+                ),
+            ));
+        }
+
         let receipt = store
             .get_receipt_for_operation(&op.operation_id)
             .ok()
             .flatten();
-        Some(RpcWriteOutcome {
-            idempotent_replay: true,
-            operation: op,
-            receipt,
-            install_report: None,
-        })
+
+        match (op.status, receipt) {
+            (OperationStatus::Applied, Some(rcpt)) => {
+                let out = RpcWriteOutcome {
+                    idempotent_replay: true,
+                    operation: op,
+                    receipt: Some(rcpt),
+                    install_report: None,
+                };
+                Some(ApiResponse::success(
+                    req_id.to_string(),
+                    serde_json::to_value(out).unwrap(),
+                ))
+            }
+            (OperationStatus::FailedPrecheck, _) => Some(ApiResponse::failure(
+                req_id.to_string(),
+                ApiError::unaccepted(
+                    ErrorCode::PreflightDependencyMissing,
+                    RetrySemantics::DoNotRetryFixInput,
+                    format!(
+                        "idempotent replay of previously rejected precheck operation `{}`",
+                        op.operation_id
+                    ),
+                    &self.engine.redactor,
+                ),
+            )),
+            _ => Some(ApiResponse::failure(
+                req_id.to_string(),
+                ApiError::accepted_unknown(
+                    ErrorCode::AcceptedOutcomeUnresolved,
+                    op.operation_id,
+                    "idempotent replay found accepted operation without terminal Applied receipt; query and reconcile before continuing",
+                    &self.engine.redactor,
+                ),
+            )),
+        }
     }
 
     fn rebind_request<T>(
@@ -1834,6 +1936,31 @@ pub fn fleet_rollout_bundle(
                             redactor,
                         )
                     })?;
+                // Initiator must ALSO independently verify `OperationStatus::Applied` AND `receipt.is_some()` (`R4.1` / `F7` / `K38`)!
+                if out.operation.status != OperationStatus::Applied || out.receipt.is_none() {
+                    halted_at = Some(target.target_id.clone());
+                    let st = if out.operation.status == OperationStatus::FailedPrecheck {
+                        TargetRolloutState::FailedBeforeAccept
+                    } else {
+                        TargetRolloutState::UnknownOutcomeQueryRequired
+                    };
+                    results.push(FleetTargetRolloutRecord {
+                        target_id: target.target_id.clone(),
+                        transport: target.transport,
+                        dispatched: true,
+                        state: st,
+                        idempotency_key: Some(idem_key),
+                        operation_id: Some(out.operation.operation_id),
+                        receipt_id: None,
+                        final_generation: None,
+                        sampled_at_utc: Utc::now(),
+                        detail: format!(
+                            "halted: target returned status={:?} without terminal Applied receipt",
+                            out.operation.status
+                        ),
+                    });
+                    continue;
+                }
                 let final_gen = out.receipt.as_ref().map(|rc| rc.final_generation);
                 let rcpt_id = out.receipt.as_ref().map(|rc| rc.receipt_id.clone());
                 results.push(FleetTargetRolloutRecord {
@@ -1852,7 +1979,16 @@ pub fn fleet_rollout_bundle(
         }
     }
 
-    let audit_file = audit_dir.join(format!("batch-{batch_id}.json"));
+    // Never overwrite a previous batch audit file on retry (`R4.1`), and propagate audit persistence errors (`K40`)!
+    let base_audit = audit_dir.join(format!("batch-{batch_id}.json"));
+    let audit_file = if base_audit.exists() {
+        audit_dir.join(format!(
+            "batch-{batch_id}-attempt-{}.json",
+            Utc::now().timestamp_millis()
+        ))
+    } else {
+        base_audit
+    };
     let audit_rec = FleetBatchAuditRecord {
         batch_id: batch_id.to_string(),
         recorded_at_utc: Utc::now(),
@@ -1861,7 +1997,17 @@ pub fn fleet_rollout_bundle(
         target_records: results.clone(),
     };
     let audit_bytes = serde_json::to_vec_pretty(&audit_rec).unwrap_or_default();
-    let _ = fs::write(&audit_file, audit_bytes);
+    fs::write(&audit_file, audit_bytes).map_err(|e| {
+        ApiError::accepted_unknown(
+            ErrorCode::InternalHostError,
+            format!("batch-{batch_id}"),
+            format!(
+                "failed persisting batch audit file `{}`: {e}",
+                audit_file.display()
+            ),
+            redactor,
+        )
+    })?;
 
     Ok(FleetBatchRolloutReport {
         batch_id: batch_id.to_string(),
@@ -1870,6 +2016,24 @@ pub fn fleet_rollout_bundle(
         audit_file_path: audit_file.to_string_lossy().to_string(),
         targets: results,
     })
+}
+
+pub fn compute_bundle_idem_tag(
+    bundle_path: &Path,
+    instance_id: Option<&str>,
+    data_verified_ready: bool,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"install_bundle|");
+    hasher.update(bundle_path.to_string_lossy().as_bytes());
+    hasher.update(b"|");
+    if let Ok(bytes) = fs::read(bundle_path) {
+        hasher.update(&bytes);
+    }
+    hasher.update(b"|");
+    hasher.update(instance_id.unwrap_or("").as_bytes());
+    hasher.update(if data_verified_ready { b"|1" } else { b"|0" });
+    format!("bundle-tag:{}", hex::encode(hasher.finalize()))
 }
 
 /// Queries a registered target for a previously submitted `idempotency_key` without re-sending any mutation (`K38`, `K39`, `A17`, `A21`, `B13`).
