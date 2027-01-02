@@ -304,7 +304,10 @@ impl<B: HostBackend> RpcEndpoint<B> {
                     &self.engine.redactor,
                 );
                 let resp = ApiResponse::<serde_json::Value>::failure("req-slot-denied", err);
-                println!("{}", resp.to_redacted_json(&self.engine.redactor));
+                println!(
+                    "{}",
+                    to_single_line_redacted_json(&resp, &self.engine.redactor)
+                );
                 let _ = std::io::stdout().flush();
                 return ErrorCode::HostLockBusy.exit_code();
             }
@@ -328,7 +331,11 @@ impl<B: HostBackend> RpcEndpoint<B> {
                     &self.engine.redactor,
                 );
                 let resp = ApiResponse::<serde_json::Value>::failure("req-session-expired", err);
-                let _ = writeln!(stdout, "{}", resp.to_redacted_json(&self.engine.redactor));
+                let _ = writeln!(
+                    stdout,
+                    "{}",
+                    to_single_line_redacted_json(&resp, &self.engine.redactor)
+                );
                 let _ = stdout.flush();
                 return ErrorCode::TransportOrTargetUnavailable.exit_code();
             }
@@ -385,7 +392,10 @@ impl<B: HostBackend> RpcEndpoint<B> {
                     );
                     let mut resp = ApiResponse::<serde_json::Value>::failure(req_id, err);
                     resp.schema_version = self.protocol_version().to_string();
-                    return (resp.to_redacted_json(&self.engine.redactor), false);
+                    return (
+                        to_single_line_redacted_json(&resp, &self.engine.redactor),
+                        false,
+                    );
                 }
             }
         }
@@ -401,7 +411,10 @@ impl<B: HostBackend> RpcEndpoint<B> {
                 );
                 let mut resp = ApiResponse::<serde_json::Value>::failure("req-parse-error", err);
                 resp.schema_version = self.protocol_version().to_string();
-                return (resp.to_redacted_json(&self.engine.redactor), false);
+                return (
+                    to_single_line_redacted_json(&resp, &self.engine.redactor),
+                    false,
+                );
             }
         };
 
@@ -410,7 +423,10 @@ impl<B: HostBackend> RpcEndpoint<B> {
         let drop_now = committed_write
             && (self.config.drop_response_after_commit
                 || std::env::var("KEEL_RPC_DROP_AFTER_COMMIT").ok().as_deref() == Some("1"));
-        (resp.to_redacted_json(&self.engine.redactor), drop_now)
+        (
+            to_single_line_redacted_json(&resp, &self.engine.redactor),
+            drop_now,
+        )
     }
 
     pub fn dispatch_request(
@@ -981,6 +997,16 @@ impl<B: HostBackend> RpcEndpoint<B> {
     }
 }
 
+fn to_single_line_redacted_json<T: Serialize>(
+    resp: &ApiResponse<T>,
+    redactor: &SecretRedactor,
+) -> String {
+    let pretty = resp.to_redacted_json(redactor);
+    serde_json::from_str::<serde_json::Value>(&pretty)
+        .and_then(|v| serde_json::to_string(&v))
+        .unwrap_or_else(|_| pretty.replace('\n', " "))
+}
+
 fn map_value_resp<T: Serialize>(resp: ApiResponse<T>) -> ApiResponse<serde_json::Value> {
     ApiResponse {
         schema_version: resp.schema_version,
@@ -1376,7 +1402,13 @@ fn send_rpc_to_target(
             let stdout_str = String::from_utf8_lossy(&output.stdout);
             let stderr_str = redactor.redact_str(&String::from_utf8_lossy(&output.stderr));
 
-            if let Some(first_json_line) = stdout_str
+            let stdout_trimmed = stdout_str.trim();
+            if let Ok(parsed) =
+                serde_json::from_str::<ApiResponse<serde_json::Value>>(stdout_trimmed)
+            {
+                return Ok(parsed);
+            }
+            if let Some(first_json_line) = stdout_trimmed
                 .lines()
                 .map(str::trim)
                 .find(|l| l.starts_with('{'))
