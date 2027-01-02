@@ -771,7 +771,7 @@ dependencies = [
 
 [[package]]
 name = "keel"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "clap",
@@ -796,7 +796,7 @@ dependencies = [
 
 [[package]]
 name = "keel-api"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "keel-core",
@@ -810,7 +810,7 @@ dependencies = [
 
 [[package]]
 name = "keel-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "hex",
@@ -827,7 +827,7 @@ dependencies = [
 
 [[package]]
 name = "keel-host"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
